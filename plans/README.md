@@ -23,6 +23,8 @@ flowchart LR
   P2 --> P7[Phase 7 MCP]
   P3 --> P8[Phase 8 Production]
   P8 --> P10[Phase 10 GitOps k3d]
+  P6 --> P11[Phase 11 Memory]
+  P10 --> P11
   P3 --> P9[Phase 9 HITL]
   P8 --> P9
 ```
@@ -33,6 +35,7 @@ flowchart LR
 |-----------|----------|
 | Pluggable LLM (`LlmProvider`) — DR Gateway default | [architecture-extensibility.md](architecture-extensibility.md), [phase-01-llm-providers.md](phase-01-llm-providers.md) |
 | Pluggable sandbox (`SandboxBackend`) — Docker default | [architecture-extensibility.md](architecture-extensibility.md), [phase-02-harness-core.md](phase-02-harness-core.md) |
+| Tiered agent memory (`MemoryStore`) — Postgres default | [phase-11-agent-memory.md](phase-11-agent-memory.md) |
 | GitOps + k3d for local/production parity | [phase-10-gitops-k3d.md](phase-10-gitops-k3d.md) |
 
 ## Harness standard coverage
@@ -43,7 +46,7 @@ flowchart LR
 | 2 | Tool registry | 2, 7 |
 | 3 | Sandbox | 2, 4, 10 |
 | 4 | Permission model | 2, 4, 9 |
-| 5 | Memory & state | 3, 6 |
+| 5 | Memory & state | 3, 6, **11** |
 | 6 | Context management | 2, 6 |
 | 7 | Subagent orchestration | 4, 6 |
 | 8 | Hooks | 2, 8 |
@@ -67,6 +70,7 @@ flowchart LR
 | 8 | [phase-08-production.md](phase-08-production.md) |
 | 9 | [phase-09-hitl.md](phase-09-hitl.md) |
 | 10 | [phase-10-gitops-k3d.md](phase-10-gitops-k3d.md) |
+| 11 | [phase-11-agent-memory.md](phase-11-agent-memory.md) |
 
 ## External references
 

@@ -21,7 +21,8 @@ All implementation plans live in [`plans/`](plans/):
 | [phase-01-llm-providers.md](plans/phase-01-llm-providers.md) | `LlmProvider` trait + adapters |
 | [phase-02-harness-core.md](plans/phase-02-harness-core.md) | QueryLoop + `SandboxBackend` |
 | [phase-03 … phase-09](plans/README.md) | Restate, subagents, MCP, production, HITL |
-| [phase-10-gitops-k3d.md](plans/phase-10-gitops-k3d.md) | **Flux + k3d GitOps deployment** |
+| [phase-10-gitops-k3d.md](plans/phase-10-gitops-k3d.md) | Flux + k3d GitOps deployment |
+| [phase-11-agent-memory.md](plans/phase-11-agent-memory.md) | **Tiered memory + `MemoryStore`** |
 
 ## Dev workflows
 

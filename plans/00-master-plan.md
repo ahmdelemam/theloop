@@ -24,7 +24,7 @@ This matches how **Claude Code**, **Cursor**, and **OpenAI Agents SDK** are arch
 | Tool registry | `assembleToolPool()`, MCP | `ToolRegistry` + `rmcp` |
 | Sandbox | worktree, container sandbox | **`SandboxBackend`** — Docker default |
 | Permissions | deny-first, subagent allowlists | `PermissionPolicy` + YAML |
-| Memory & state | scratchpad, git checkpoints | Restate K/V + `artifacts/` |
+| Memory & state | scratchpad, git checkpoints | Restate K/V (working) + **`MemoryStore`** (episodic/semantic) |
 | Context management | compact → handoff reset | `ContextPipeline` |
 | Subagents | Agent tool, summary return | `spawn_subagent` + Worker RPC |
 | Hooks | 27 lifecycle events | `HookRegistry` trait |
@@ -49,6 +49,7 @@ flowchart TB
   subgraph ports [Pluggable Ports]
     LlmPort[LlmProvider trait]
     SandboxPort[SandboxBackend trait]
+    MemoryPort[MemoryStore trait]
   end
 
   subgraph restate [Restate]
@@ -62,6 +63,7 @@ flowchart TB
     DR[DR Gateway]
     OAI[OpenAI compatible]
     Docker[Docker sandbox]
+    PG[Postgres memory]
     MCP[MCP Servers]
   end
 
@@ -70,6 +72,8 @@ flowchart TB
   QueryLoop --> CtxPipe
   QueryLoop --> LlmPort
   ToolReg --> SandboxPort
+  QueryLoop --> MemoryPort
+  MemoryPort --> PG
   LlmPort --> DR
   LlmPort --> OAI
   SandboxPort --> Docker
@@ -85,6 +89,7 @@ flowchart TB
 | Restate | Durable journal for LLM/tool/subagent steps. Virtual Objects for per-session state. Awakeables for HITL. |
 | **`LlmProvider` trait** | DR Gateway default; swap to OpenAI/Ollama/Azure via `config/llm.yaml` — no harness rewrite. |
 | **`SandboxBackend` trait** | Docker default; extend to K8s Job / E2B / Modal via config — tools unchanged. |
+| **`MemoryStore` trait** | Postgres+pgvector default; Mem0/Zep optional; JIT `recall` tools |
 | **GitOps + k3d** | Same manifests local and prod; Flux reconciles git → cluster. |
 | No LangGraph v1 | Restate provides outer durability; harness primitives match Claude/Cursor directly. |
 
@@ -95,15 +100,17 @@ the-loop/
 ├── Cargo.toml
 ├── deploy/                 # GitOps: Kustomize + Flux (see phase-10)
 ├── config/
-│   ├── llm.yaml            # provider selection
-│   ├── sandbox.yaml        # backend selection
+│   ├── llm.yaml
+│   ├── sandbox.yaml
+│   ├── memory.yaml
 │   └── agents.yaml
 ├── crates/
 │   ├── the-loop-cli/
 │   ├── the-loop-harness/
 │   ├── the-loop-restate/
-│   ├── the-loop-llm/       # LlmProvider + adapters
-│   ├── the-loop-sandbox/   # SandboxBackend + adapters
+│   ├── the-loop-llm/
+│   ├── the-loop-sandbox/
+│   ├── the-loop-memory/
 │   └── the-loop-types/
 └── plans/
 ```
@@ -112,7 +119,7 @@ the-loop/
 
 | Phase | Doc | Deliverable |
 |-------|-----|-------------|
-| — | [architecture-extensibility.md](architecture-extensibility.md) | LLM + sandbox trait design |
+| — | [architecture-extensibility.md](architecture-extensibility.md) | LLM + sandbox + memory traits |
 | 0 | [phase-00-scaffold.md](phase-00-scaffold.md) | Workspace, compose, deploy/ skeleton |
 | 1 | [phase-01-llm-providers.md](phase-01-llm-providers.md) | `LlmProvider` + DR + OpenAI adapters |
 | 2 | [phase-02-harness-core.md](phase-02-harness-core.md) | QueryLoop + `SandboxBackend` |
@@ -124,6 +131,7 @@ the-loop/
 | 8 | [phase-08-production.md](phase-08-production.md) | OTel, images, CI |
 | 9 | [phase-09-hitl.md](phase-09-hitl.md) | Awakeables, approve/cancel |
 | 10 | [phase-10-gitops-k3d.md](phase-10-gitops-k3d.md) | Flux + k3d local cluster |
+| 11 | [phase-11-agent-memory.md](phase-11-agent-memory.md) | Tiered memory + `MemoryStore` |
 
 ## Dev vs integration paths
 
@@ -137,8 +145,8 @@ the-loop/
 
 - HTTP API / web UI
 - A2A protocol
-- Semantic memory (Mem0/Zep)
-- `KubernetesJobSandboxBackend` (planned; trait ready in v1)
+- `KubernetesJobSandboxBackend` (trait ready in v1)
+- Zep temporal graph (full validity windows — v1 uses Postgres `valid_until`)
 - Restate Cloud
 
 ## Global risks

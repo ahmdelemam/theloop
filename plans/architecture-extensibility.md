@@ -9,8 +9,8 @@ A production harness must not hard-code vendors. Teams use different LLM backend
 **Principle:** The harness (`QueryLoop`, tools, permissions) depends on **traits**, not concrete HTTP clients or container runtimes. Configuration selects implementations at startup — same pattern OpenAI Agents SDK uses for “bring your own model” and Codex uses for sandbox backends.
 
 This follows the **ports and adapters** (hexagonal) architecture:
-- **Ports** = `LlmProvider`, `SandboxBackend` traits (in `the-loop-types` or dedicated crates)
-- **Adapters** = `DatarobotGatewayProvider`, `OpenAiCompatibleProvider`, `DockerSandboxBackend`, …
+- **Ports** = `LlmProvider`, `SandboxBackend`, `MemoryStore` traits
+- **Adapters** = `DatarobotGatewayProvider`, `DockerSandboxBackend`, `PostgresMemoryStore`, …
 
 ---
 
@@ -218,6 +218,46 @@ Minimal image with `git`, `ripgrep`, `ca-certificates` — agent shell runs **in
 
 ---
 
+## Memory store abstraction
+
+### Why a trait, not “just pgvector” or only Mem0
+
+| Reason | Explanation |
+|--------|-------------|
+| **Restate ≠ long-term memory** | Session K/V is working memory for one task; cross-session recall needs a dedicated store |
+| **Tiered model** | Working (context), episodic (events), semantic (facts), procedural (skills) — different write/read paths |
+| **Vendor choice** | Postgres+pgvector self-hosted (GitOps default) vs Mem0/Zep managed APIs |
+| **Testability** | `FileMemoryStore` for CI without database |
+
+Full design: [phase-11-agent-memory.md](phase-11-agent-memory.md).
+
+### Port: `MemoryStore`
+
+```rust
+#[async_trait]
+pub trait MemoryStore: Send + Sync {
+    fn id(&self) -> &'static str;
+    async fn remember(&self, scope: &MemoryScope, record: MemoryRecord) -> Result<String, MemoryError>;
+    async fn recall(&self, scope: &MemoryScope, query: &str, opts: RecallOptions) -> Result<Vec<MemoryRecord>, MemoryError>;
+    async fn append_episode(&self, scope: &MemoryScope, episode: EpisodeRecord) -> Result<(), MemoryError>;
+    async fn upsert_semantic_fact(&self, scope: &MemoryScope, fact: SemanticFact) -> Result<MemoryWriteAction, MemoryError>;
+}
+```
+
+### Adapters
+
+| Adapter | Default? | Why |
+|---------|----------|-----|
+| `PostgresMemoryStore` | Prod + k3d | ACID, pgvector, deploy via Flux |
+| `SqliteMemoryStore` | Dev | No cluster required |
+| `FileMemoryStore` | Bootstrap | Claude-style markdown; Phase 11a |
+| `Mem0Adapter` | Optional | Drop-in SaaS extraction |
+| `ZepAdapter` | Optional | Temporal fact validity |
+
+**Consolidation** runs in Restate (`ctx.run`) at session end — extracts facts from transcript via `LlmProvider`, writes to store. **Recall** is JIT via agent tools (`remember`, `recall`), not auto-stuffed every turn.
+
+---
+
 ## How components wire together
 
 ```mermaid
@@ -225,11 +265,13 @@ flowchart TB
   subgraph config [Config YAML]
     LlmYaml[llm.yaml]
     SandboxYaml[sandbox.yaml]
+    MemoryYaml[memory.yaml]
   end
 
   subgraph factories [Factories at startup]
     LlmFactory[build_provider]
     SandboxFactory[build_sandbox_backend]
+    MemoryFactory[build_memory_store]
   end
 
   subgraph harness [the-loop-harness]
@@ -239,8 +281,11 @@ flowchart TB
 
   LlmYaml --> LlmFactory
   SandboxYaml --> SandboxFactory
+  MemoryYaml --> MemoryFactory
   LlmFactory --> QueryLoop
   SandboxFactory --> Tools
+  MemoryFactory --> Tools
+  MemoryFactory --> QueryLoop
   QueryLoop -->|dyn LlmProvider| DR[DR Gateway]
   QueryLoop -->|dyn LlmProvider| OAI[OpenAI compatible]
   Tools -->|dyn SandboxBackend| Docker[Docker]
@@ -251,11 +296,11 @@ flowchart TB
 
 ## Testing strategy per backend
 
-| Layer | LLM | Sandbox |
-|-------|-----|---------|
-| Unit tests | `MockLlmProvider` | `LocalFsSandboxBackend` |
-| Integration | `wiremock` OpenAI shape | `DockerSandboxBackend` on CI runner with Docker |
-| k3d cluster | Real DR or mock gateway in cluster | Docker socket or K8s Job backend |
+| Layer | LLM | Sandbox | Memory |
+|-------|-----|---------|--------|
+| Unit tests | `MockLlmProvider` | `LocalFsSandboxBackend` | `FileMemoryStore` |
+| Integration | `wiremock` | `DockerSandboxBackend` | testcontainers Postgres |
+| k3d cluster | DR or mock gateway | Docker or K8s Job | Postgres in cluster |
 
 ---
 
@@ -263,7 +308,8 @@ flowchart TB
 
 - **ADR-004:** LLM via `LlmProvider` trait; DR gateway as default adapter, not sole implementation
 - **ADR-005:** Sandbox via `SandboxBackend` trait; Docker default; local FS for tests only
-- **ADR-006:** GitOps (Flux) + k3d for local cluster parity with production — see [phase-10-gitops-k3d.md](phase-10-gitops-k3d.md)
+- **ADR-006:** GitOps (Flux) + k3d — [phase-10-gitops-k3d.md](phase-10-gitops-k3d.md)
+- **ADR-007:** Memory via `MemoryStore` trait; Postgres+pgvector default; Mem0/Zep optional — [phase-11-agent-memory.md](phase-11-agent-memory.md)
 
 ---
 
@@ -272,3 +318,4 @@ flowchart TB
 - [phase-01-llm-providers.md](phase-01-llm-providers.md) — implementation detail for LLM adapters
 - [phase-02-harness-core.md](phase-02-harness-core.md) — tools use `SandboxBackend`
 - [phase-10-gitops-k3d.md](phase-10-gitops-k3d.md) — deploy worker + Restate + sandbox image via GitOps
+- [phase-11-agent-memory.md](phase-11-agent-memory.md) — tiered memory + `MemoryStore` adapters
