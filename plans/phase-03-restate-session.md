@@ -144,7 +144,7 @@ async fn run(
     };
     ctx.set("task_state", &state).await?;
 
-    let gateway = build_gateway_from_env()?;
+    let gateway = build_provider_from_config(&app_config.llm)?;  // Arc<dyn LlmProvider>
     let loop_config = QueryLoopConfig { /* ... */ };
 
     for turn in 0..loop_config.max_turns {
@@ -154,7 +154,11 @@ async fn run(
         // 2. Durable LLM call
         let request = ChatRequest { messages, .. };
         let response = ctx
-            .run(|| gateway.chat_completions(request))
+            .run(|| {
+                let p = provider.clone();
+                let req = request.clone();
+                async move { p.chat_completions(req).await }
+            })
             .await
             .map_err(HandlerError::from)?;
 

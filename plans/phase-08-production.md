@@ -11,12 +11,13 @@ Make the-loop **deployable, observable, and safe** for production use: tracing, 
 ## Acceptance criteria
 
 - [ ] OpenTelemetry traces exported (OTLP or stdout in dev)
-- [ ] Multi-stage `Dockerfile` produces minimal runtime image
+- [ ] Multi-stage `Dockerfile` produces minimal runtime image (+ `deploy/sandbox-image/Dockerfile`)
 - [ ] GitHub Actions: `fmt`, `clippy`, `test` on PR
-- [ ] `figment`-based layered config
+- [ ] `figment`-based layered config (includes `llm.yaml`, `sandbox.yaml`)
 - [ ] Global guardrails: max turns, max parallel workers, max session duration
-- [ ] Graceful shutdown on SIGTERM (drain MCP, stop HTTP server)
+- [ ] Graceful shutdown on SIGTERM (drain MCP, destroy sandboxes, stop HTTP server)
 - [ ] Health endpoint for k8s/load balancers
+- [ ] Images published to GHCR for Flux — see [phase-10-gitops-k3d.md](phase-10-gitops-k3d.md)
 
 ---
 
@@ -258,11 +259,13 @@ pub fn cleanup_artifacts(dir: &Path, max_age: Duration) -> Result<usize>;
 
 ## Deployment paths
 
-| Environment | Restate | Worker |
-|-------------|---------|--------|
-| Local dev | docker compose | `cargo run -- serve` |
-| Staging | docker compose / Restate Cloud | Docker worker |
-| Production | Restate Cloud or k8s operator | k8s Deployment |
+| Environment | Restate | Worker | Sandbox | Why |
+|-------------|---------|--------|---------|-----|
+| **Fast dev** | docker compose | `cargo run` | Docker on host | No k8s overhead |
+| **Local GitOps** | k3d manifest | Flux deployment | Docker via socket or in-cluster | Manifest validation |
+| **Production** | k3d/EKS/GKE | Flux + GHCR image | K8s Job backend (v2) | GitOps single path |
+
+Full GitOps design: [phase-10-gitops-k3d.md](phase-10-gitops-k3d.md).
 
 Reference: [Restate Cloud](https://restate.dev/cloud), [Connecting services](https://docs.restate.dev/cloud/connecting-services)
 

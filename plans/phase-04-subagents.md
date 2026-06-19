@@ -152,9 +152,10 @@ async fn execute(&self, ctx: Context<'_>, handoff: SubagentHandoff) -> Result<Su
     let config = AgentConfig::load("config/agents.yaml")?;
     let agent_def = config.get(&handoff.agent_type)?;
 
-    let sandbox = ExecutionSandbox::for_subagent(&handoff.parent_session_id, &handoff.subagent_id)?;
-    let permissions = config.permissions_for(&handoff.agent_type);
-    let registry = ToolRegistry::for_agent(agent_def, sandbox);  // no spawn_subagent for v1
+    let sandbox = sandbox_backend
+        .create(SandboxCreateOptions { session_id: handoff.parent_session_id.clone(), .. })
+        .await?;
+    let registry = ToolRegistry::for_agent(agent_def, sandbox.clone(), sandbox_backend.clone());
 
     let system_prompt = format!(
         "{}\n\n## Task\n{}\n\n## Context from parent\n{}",

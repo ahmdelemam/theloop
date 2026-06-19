@@ -11,7 +11,9 @@ Establish the repository skeleton, local Restate infrastructure, and documentati
 ## Acceptance criteria
 
 - [ ] `cargo build` succeeds on empty workspace (stub crates)
-- [ ] `docker compose up` starts Restate server (ingress `:8080`, admin `:9070`)
+- [ ] `docker compose up` starts Restate server (ingress `:8080`, admin `:9070`) — **fast dev path**
+- [ ] `deploy/` skeleton for GitOps (Kustomize base + `local` overlay) — see [phase-10-gitops-k3d.md](phase-10-gitops-k3d.md)
+- [ ] `config/llm.yaml`, `config/sandbox.yaml` stubs (provider + sandbox backend selection)
 - [ ] `AGENTS.md`, `docs/DECISIONS.md`, `.env.example` exist
 - [ ] `restate deployments register` documented in README
 - [ ] `.env` gitignored; secrets never committed
@@ -50,6 +52,18 @@ OpenAI Codex, Cursor, and Claude Code all use root-level agent instruction files
 
 Reference: [OpenAI AGENTS.md](https://developers.openai.com/codex/guides/agents-md)
 
+### GitOps + k3d (integration test path)
+
+**Why not only docker compose:** Compose cannot validate Kubernetes manifests, sandbox RBAC, or Flux reconciliation. k3d gives a real API locally; Flux keeps cluster state in git — same PR deploys elsewhere later.
+
+Tools to install (document in `deploy/README.md`):
+- [k3d](https://k3d.io/) — K3s in Docker
+- [flux](https://fluxcd.io/) — GitOps controller CLI
+- [kubectl](https://kubernetes.io/docs/tasks/tools/)
+- [sops](https://getsops.io/) + [age](https://age-encryption.org/) — encrypted secrets in git (Phase 10)
+
+Phase 0 creates **empty** `deploy/` tree; Phase 10 fills manifests.
+
 ---
 
 ## Files to create
@@ -62,6 +76,7 @@ resolver = "2"
 members = [
   "crates/the-loop-types",
   "crates/the-loop-llm",
+  "crates/the-loop-sandbox",
   "crates/the-loop-harness",
   "crates/the-loop-restate",
   "crates/the-loop-cli",
@@ -90,7 +105,8 @@ Each crate gets minimal `lib.rs` / `main.rs` with `pub fn placeholder() {}` so `
 | Crate | Type | Why separate |
 |-------|------|--------------|
 | `the-loop-types` | lib | Shared serde types avoid circular deps between harness and restate |
-| `the-loop-llm` | lib | HTTP client testable in isolation |
+| `the-loop-llm` | lib | `LlmProvider` trait + adapters (DR default) |
+| `the-loop-sandbox` | lib | `SandboxBackend` trait + Docker/local adapters |
 | `the-loop-harness` | lib | Core loop without Restate dependency |
 | `the-loop-restate` | lib | Only crate that depends on `restate-sdk` |
 | `the-loop-cli` | bin | Thin CLI; depends on all libs |
@@ -139,7 +155,7 @@ ADR template for every non-obvious choice:
 **Consequences:** ...
 ```
 
-Seed ADR-001 (Rust), ADR-002 (Restate), ADR-003 (DR LLM Gateway only).
+Seed ADR-001 (Rust), ADR-002 (Restate), ADR-003 (pluggable LLM — DR default), ADR-004 (pluggable sandbox — Docker default), ADR-005 (GitOps + k3d).
 
 ### `AGENTS.md`
 
@@ -149,9 +165,47 @@ Project-level instructions for agents working in this repo:
 - Follow `plans/` phase order
 - Subagent tools must use allowlists
 
+### `config/llm.yaml` (stub)
+
+```yaml
+provider: datarobot
+datarobot:
+  api_url_env: DATAROBOT_API_URL
+  api_key_env: DATAROBOT_API_KEY
+openai_compatible:
+  base_url: https://api.openai.com/v1
+  api_key_env: OPENAI_API_KEY
+```
+
+**Why file-based provider selection:** Change backend without recompile — see [architecture-extensibility.md](architecture-extensibility.md).
+
+### `config/sandbox.yaml` (stub)
+
+```yaml
+backend: docker
+docker:
+  image: ghcr.io/ahmdelemam/the-loop-sandbox:latest
+  network: isolated
+local_fs:
+  root: ./artifacts
+```
+
 ### `config/agents.yaml` (stub)
 
-Empty `agents: {}` — populated in Phase 4.
+Empty `agents: {}` — populated in Phase 4. May include per-agent `llm.provider` overrides.
+
+### `deploy/` skeleton
+
+```
+deploy/
+├── README.md
+├── k3d/cluster.yaml
+├── scripts/k3d-create.sh
+├── base/.gitkeep
+└── overlays/local/.gitkeep
+```
+
+**Why in Phase 0:** Establishes GitOps layout early; Phase 10 implements manifests.
 
 ### `rust-toolchain.toml`
 
@@ -178,10 +232,15 @@ the-loop/
 ├── README.md
 ├── config/
 │   ├── agents.yaml
+│   ├── llm.yaml
+│   ├── sandbox.yaml
 │   └── skills/.gitkeep
+├── deploy/                 # GitOps manifests (k3d local + future prod)
+├── Makefile                # cluster-up, cluster-down (Phase 10)
 ├── crates/
 │   ├── the-loop-types/
 │   ├── the-loop-llm/
+│   ├── the-loop-sandbox/
 │   ├── the-loop-harness/
 │   ├── the-loop-restate/
 │   └── the-loop-cli/
@@ -212,4 +271,4 @@ cargo test --workspace                  # empty tests OK
 
 ## Next phase
 
-→ [phase-01-llm-gateway.md](phase-01-llm-gateway.md)
+→ [phase-01-llm-providers.md](phase-01-llm-providers.md)

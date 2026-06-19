@@ -4,22 +4,17 @@ This folder contains the **detailed, phase-by-phase implementation plans** for t
 
 ## How to read these docs
 
-1. Start with **[00-master-plan.md](00-master-plan.md)** for architecture, harness-standard mapping, and crate layout.
-2. Implement phases **in order** — each phase builds on the previous.
-3. Each phase doc includes:
-   - **Goals** and acceptance criteria
-   - **Research references** (Restate, DR docs, industry harness patterns)
-   - **Files to create** with rationale
-   - **API / type sketches**
-   - **Tests** to write
-   - **Risks** and mitigations
+1. Start with **[00-master-plan.md](00-master-plan.md)** for architecture and phase index.
+2. Read **[architecture-extensibility.md](architecture-extensibility.md)** for pluggable LLM providers and sandboxes.
+3. Implement phases **in order** — each phase builds on the previous.
+4. Each phase doc includes goals, acceptance criteria, **why** we use each tool, research references, and risks.
 
 ## Phase dependency graph
 
 ```mermaid
 flowchart LR
-  P0[Phase 0 Scaffold] --> P1[Phase 1 LLM]
-  P1 --> P2[Phase 2 Harness]
+  P0[Phase 0 Scaffold] --> P1[Phase 1 LLM Providers]
+  P1 --> P2[Phase 2 Harness + Sandbox]
   P2 --> P3[Phase 3 Restate]
   P3 --> P4[Phase 4 Subagents]
   P4 --> P5[Phase 5 Planner Judge]
@@ -27,9 +22,18 @@ flowchart LR
   P5 --> P6
   P2 --> P7[Phase 7 MCP]
   P3 --> P8[Phase 8 Production]
+  P8 --> P10[Phase 10 GitOps k3d]
   P3 --> P9[Phase 9 HITL]
   P8 --> P9
 ```
+
+## Key design principles
+
+| Principle | Document |
+|-----------|----------|
+| Pluggable LLM (`LlmProvider`) — DR Gateway default | [architecture-extensibility.md](architecture-extensibility.md), [phase-01-llm-providers.md](phase-01-llm-providers.md) |
+| Pluggable sandbox (`SandboxBackend`) — Docker default | [architecture-extensibility.md](architecture-extensibility.md), [phase-02-harness-core.md](phase-02-harness-core.md) |
+| GitOps + k3d for local/production parity | [phase-10-gitops-k3d.md](phase-10-gitops-k3d.md) |
 
 ## Harness standard coverage
 
@@ -37,7 +41,7 @@ flowchart LR
 |---|-------------------|---------------|
 | 1 | System prompt + skills | 0, 2 |
 | 2 | Tool registry | 2, 7 |
-| 3 | Sandbox | 2, 4 |
+| 3 | Sandbox | 2, 4, 10 |
 | 4 | Permission model | 2, 4, 9 |
 | 5 | Memory & state | 3, 6 |
 | 6 | Context management | 2, 6 |
@@ -46,10 +50,30 @@ flowchart LR
 | 9 | Observability | 8 |
 | 10 | Eval loop (Judge) | 5 |
 
+## Phase index
+
+| Phase | Document |
+|-------|----------|
+| — | [00-master-plan.md](00-master-plan.md) |
+| — | [architecture-extensibility.md](architecture-extensibility.md) |
+| 0 | [phase-00-scaffold.md](phase-00-scaffold.md) |
+| 1 | [phase-01-llm-providers.md](phase-01-llm-providers.md) |
+| 2 | [phase-02-harness-core.md](phase-02-harness-core.md) |
+| 3 | [phase-03-restate-session.md](phase-03-restate-session.md) |
+| 4 | [phase-04-subagents.md](phase-04-subagents.md) |
+| 5 | [phase-05-planner-judge.md](phase-05-planner-judge.md) |
+| 6 | [phase-06-parallel-dag.md](phase-06-parallel-dag.md) |
+| 7 | [phase-07-mcp.md](phase-07-mcp.md) |
+| 8 | [phase-08-production.md](phase-08-production.md) |
+| 9 | [phase-09-hitl.md](phase-09-hitl.md) |
+| 10 | [phase-10-gitops-k3d.md](phase-10-gitops-k3d.md) |
+
 ## External references
 
 - [Restate AI patterns](https://docs.restate.dev/ai)
 - [Restate Rust SDK](https://docs.restate.dev/develop/rust)
 - [DataRobot LLM Gateway](https://docs.datarobot.com/en/docs/agentic-ai/genai-code/dr-llm-gateway.html)
+- [Flux CD](https://fluxcd.io/flux/get-started/)
+- [k3d](https://k3d.io/)
 - [MCP Rust SDK (rmcp)](https://github.com/modelcontextprotocol/rust-sdk)
 - [Agentic Harness Engineering (2026)](https://www.innobu.com/en/agentic-harness-engineering.html)

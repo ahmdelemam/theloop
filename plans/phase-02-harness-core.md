@@ -1,17 +1,23 @@
-# Phase 2 — Harness Core (`the-loop-harness`)
+# Phase 2 — Harness Core (`the-loop-harness` + `the-loop-sandbox`)
 
-**Depends on:** [Phase 1](phase-01-llm-gateway.md)  
+**Depends on:** [Phase 1](phase-01-llm-providers.md)  
 **Blocks:** Phase 3+  
-**Estimated effort:** 5–7 days
+**Estimated effort:** 6–8 days
+
+> **Design context:** [architecture-extensibility.md](architecture-extensibility.md) — `LlmProvider` + `SandboxBackend` traits
 
 ## Goals
 
 Implement the **agent harness runtime** without Restate — the same layer Claude Code implements in `query.ts` and Cursor implements in its agent loop. Must be fully unit-testable with in-memory session state.
 
+Introduce **`the-loop-sandbox`** with pluggable backends: **Docker default**, **local filesystem** for unit tests.
+
 ## Acceptance criteria
 
-- [ ] `QueryLoop` runs multi-turn ReAct loop with mock LLM
-- [ ] `ToolRegistry` dispatches 4 built-in tools: `read_file`, `write_file`, `glob_search`, `grep`
+- [ ] `QueryLoop` runs multi-turn ReAct loop with `MockLlmProvider` (trait, not concrete client)
+- [ ] `SandboxBackend` trait with `DockerSandboxBackend` (default) + `LocalFsSandboxBackend` (tests)
+- [ ] `shell`, `read_file`, `write_file` tools use `SandboxBackend` — not host filesystem
+- [ ] `ToolRegistry` dispatches: `read_file`, `write_file`, `glob_search`, `grep`, `shell`
 - [ ] `ContextPipeline` runs stages 1–3 (budget, microcompact, scratchpad flush)
 - [ ] `PermissionPolicy` blocks denied tools before execution
 - [ ] `HookRegistry` fires `pre_tool_use` / `post_tool_use`
@@ -70,6 +76,30 @@ while turn < max_turns && !done:
 | `write_file` | Write/Edit | write |
 | `glob_search` | Glob | file search |
 | `grep` | Grep | codebase_search |
+| `shell` | Bash tool | terminal — **runs inside sandbox** |
+
+---
+
+## Sandbox backends (why pluggable)
+
+| Backend | When | Why |
+|---------|------|-----|
+| **`DockerSandboxBackend`** | Default local + k3d worker with docker.sock | Real isolation; matches OpenAI Agents SDK container sandbox pattern |
+| **`LocalFsSandboxBackend`** | `cargo test`, CI without Docker | Fast; path traversal checks still apply |
+| **`KubernetesJobSandboxBackend`** | v2 / prod overlay | No docker.sock in pod; sandbox as K8s Job — see [phase-10-gitops-k3d.md](phase-10-gitops-k3d.md) |
+
+Config: `config/sandbox.yaml` — `backend: docker | local_fs`.
+
+**Why Docker default:** `shell` on host is unsafe; container enforces network isolation (`network: isolated`) and resource limits.
+
+### `bollard` crate
+
+**Why bollard:** Official Docker HTTP API client in Rust; async; no shelling out to `docker` CLI (easier to test and secure).
+
+```toml
+# the-loop-sandbox
+bollard = "0.18"
+```
 
 ---
 
@@ -79,7 +109,8 @@ while turn < max_turns && !done:
 
 | Crate | Why |
 |-------|-----|
-| `the-loop-llm` | LLM calls |
+| `the-loop-llm` | `Arc<dyn LlmProvider>` |
+| `the-loop-sandbox` | `Arc<dyn SandboxBackend>` |
 | `the-loop-types` | `SessionState`, `ToolResult` |
 | `async-trait` | `Tool` trait async methods |
 | `tokio` | Async runtime |
@@ -122,8 +153,9 @@ pub trait Tool: Send + Sync {
 
 pub struct ToolContext {
     pub session_id: String,
-    pub workspace_root: PathBuf,  // sandbox root
+    pub sandbox: SandboxHandle,   // active container or local_fs root
     pub agent_id: String,
+    pub sandbox_backend: Arc<dyn SandboxBackend>,
 }
 ```
 
@@ -131,8 +163,9 @@ pub struct ToolContext {
 
 ```rust
 pub struct QueryLoop {
-    pub gateway: Arc<LlmGateway>,
+    pub llm: Arc<dyn LlmProvider>,
     pub registry: Arc<ToolRegistry>,
+    pub sandbox_backend: Arc<dyn SandboxBackend>,
     pub permissions: Arc<PermissionPolicy>,
     pub hooks: Arc<HookRegistry>,
     pub context_pipeline: ContextPipeline,
@@ -146,21 +179,25 @@ pub struct QueryLoopConfig {
 }
 ```
 
-### `ExecutionSandbox`
+### Session sandbox lifecycle
 
 ```rust
-pub struct ExecutionSandbox {
-    root: PathBuf,  // artifacts/{session_id}/workspace/
-}
+// At session start (QueryLoop or Restate handler):
+let handle = sandbox_backend
+    .create(SandboxCreateOptions {
+        session_id: session_id.clone(),
+        image: config.sandbox.docker.image.clone(),
+        ..
+    })
+    .await?;
 
-impl ExecutionSandbox {
-    pub fn resolve(&self, relative: &str) -> Result<PathBuf, SandboxError> {
-        // Canonicalize; reject path traversal (../)
-    }
-}
+// At session end:
+sandbox_backend.destroy(&handle).await?;
 ```
 
-**Why per-session workspace:** Cursor uses worktree isolation; we use directory sandbox. Writes never escape session root.
+**Why explicit create/destroy:** Docker containers must be cleaned up; GitOps env may enforce pod lifecycle limits.
+
+`LocalFsSandboxBackend` maps `create` → `artifacts/{session_id}/workspace/` on host.
 
 ---
 
@@ -252,7 +289,8 @@ Claude Code has 27 hook event types; we start with 4, extend as needed.
 | `query_loop_single_turn_answer` | Mock LLM returns text, no tools |
 | `query_loop_tool_round_trip` | Mock LLM calls read_file → result fed back |
 | `permission_denies_shell` | Tool blocked before execute |
-| `sandbox_blocks_traversal` | `../../etc/passwd` rejected |
+| `docker_sandbox_exec` | Integration test — requires Docker |
+| `local_fs_blocks_traversal` | `../../etc/passwd` rejected |
 | `microcompact_truncates_old_tools` | Old tool outputs shortened |
 | `hook_blocks_on_pre` | pre_tool_use returns Err |
 
@@ -265,7 +303,7 @@ struct MockLlm {
 // Implement LlmBackend trait for test injection
 ```
 
-**Why trait abstraction:** `QueryLoop` accepts `dyn LlmBackend` in tests; production uses `LlmGateway`.
+**Why trait abstraction:** `QueryLoop` accepts `dyn LlmProvider` + `dyn SandboxBackend` in tests; production uses config factory.
 
 ---
 

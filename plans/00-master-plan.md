@@ -1,16 +1,18 @@
 # Master Plan — the-loop Rust Agent Harness
 
 > **Status:** Planning  
-> **Stack:** Rust + Restate + DataRobot LLM Gateway  
+> **Stack:** Rust + Restate + **pluggable LLM providers** (DR Gateway default) + **pluggable sandboxes** (Docker default)  
+> **Deploy:** GitOps (Flux) + **k3d** local cluster  
 > **Interface:** CLI first (`serve | run | status | cancel | approve | models`)
 
-Detailed per-phase plans: see [README.md](README.md).
+Detailed per-phase plans: see [README.md](README.md).  
+Extensibility design: [architecture-extensibility.md](architecture-extensibility.md).
 
 ---
 
 ## What we are building
 
-**the-loop** is a **harness** — the runtime OS around the model. The model (via DR LLM Gateway) generates decisions; the harness owns tool dispatch, subagent isolation, context budgets, permissions, durable state, hooks, and observability.
+**the-loop** is a **harness** — the runtime OS around the model. The model comes from a configurable **`LlmProvider`** (DataRobot LLM Gateway by default); the harness owns tool dispatch, **sandboxed execution**, subagent isolation, context budgets, permissions, durable state, hooks, and observability.
 
 This matches how **Claude Code**, **Cursor**, and **OpenAI Agents SDK** are architected in 2026: the model is commodity; the harness determines reliability.
 
@@ -20,7 +22,7 @@ This matches how **Claude Code**, **Cursor**, and **OpenAI Agents SDK** are arch
 |-----------|-----------------|----------|
 | System prompt + skills | `AGENTS.md`, skills JIT | `AGENTS.md`, `config/skills/` |
 | Tool registry | `assembleToolPool()`, MCP | `ToolRegistry` + `rmcp` |
-| Sandbox | worktree, shell sandbox | `ExecutionSandbox` per session |
+| Sandbox | worktree, container sandbox | **`SandboxBackend`** — Docker default |
 | Permissions | deny-first, subagent allowlists | `PermissionPolicy` + YAML |
 | Memory & state | scratchpad, git checkpoints | Restate K/V + `artifacts/` |
 | Context management | compact → handoff reset | `ContextPipeline` |
@@ -44,6 +46,11 @@ flowchart TB
     Perms[PermissionPolicy]
   end
 
+  subgraph ports [Pluggable Ports]
+    LlmPort[LlmProvider trait]
+    SandboxPort[SandboxBackend trait]
+  end
+
   subgraph restate [Restate]
     SessionVO[Session VirtualObject]
     PlannerSvc[Planner Service]
@@ -51,78 +58,95 @@ flowchart TB
     JudgeSvc[Judge Service]
   end
 
-  subgraph external [External]
-    DRGW[DR LLM Gateway]
+  subgraph adapters [Adapters config-selected]
+    DR[DR Gateway]
+    OAI[OpenAI compatible]
+    Docker[Docker sandbox]
     MCP[MCP Servers]
-    FS[Artifact FS]
   end
 
   CLI --> SessionVO
   SessionVO --> QueryLoop
-  QueryLoop --> CtxPipe --> DRGW
-  QueryLoop --> ToolReg
+  QueryLoop --> CtxPipe
+  QueryLoop --> LlmPort
+  ToolReg --> SandboxPort
+  LlmPort --> DR
+  LlmPort --> OAI
+  SandboxPort --> Docker
   ToolReg --> WorkerSvc
-  QueryLoop --> PlannerSvc
-  QueryLoop --> JudgeSvc
-  WorkerSvc --> DRGW
   ToolReg --> MCP
-  SessionVO --> FS
 ```
 
-## Why Rust + Restate
+## Why Rust + Restate + extensibility
 
 | Choice | Rationale |
 |--------|-----------|
-| Rust | Harness is systems code: permissions, sandbox, hooks. Compile-time state machines, single binary, no GC pauses on long sessions. |
+| Rust | Harness is systems code: permissions, sandbox, hooks. Compile-time state machines, single binary, no GC pauses. |
 | Restate | Durable journal for LLM/tool/subagent steps. Virtual Objects for per-session state. Awakeables for HITL. |
-| DR LLM Gateway only | Org governance, OpenAI-compatible API, per-agent model routing from catalog. |
-| No LangGraph v1 | Restate provides outer durability; we implement harness primitives directly (Claude/Cursor model). |
+| **`LlmProvider` trait** | DR Gateway default; swap to OpenAI/Ollama/Azure via `config/llm.yaml` — no harness rewrite. |
+| **`SandboxBackend` trait** | Docker default; extend to K8s Job / E2B / Modal via config — tools unchanged. |
+| **GitOps + k3d** | Same manifests local and prod; Flux reconciles git → cluster. |
+| No LangGraph v1 | Restate provides outer durability; harness primitives match Claude/Cursor directly. |
 
 ## Crate layout
 
 ```
 the-loop/
 ├── Cargo.toml
+├── deploy/                 # GitOps: Kustomize + Flux (see phase-10)
+├── config/
+│   ├── llm.yaml            # provider selection
+│   ├── sandbox.yaml        # backend selection
+│   └── agents.yaml
 ├── crates/
-│   ├── the-loop-cli/       # clap binary
-│   ├── the-loop-harness/   # query loop, tools, context, hooks
-│   ├── the-loop-restate/   # Restate services
-│   ├── the-loop-llm/       # DR Gateway client
-│   └── the-loop-types/     # shared types
-├── config/agents.yaml
-├── config/skills/
-├── AGENTS.md
-├── docker-compose.yml
-└── plans/                  # this folder
+│   ├── the-loop-cli/
+│   ├── the-loop-harness/
+│   ├── the-loop-restate/
+│   ├── the-loop-llm/       # LlmProvider + adapters
+│   ├── the-loop-sandbox/   # SandboxBackend + adapters
+│   └── the-loop-types/
+└── plans/
 ```
 
 ## Phase index
 
 | Phase | Doc | Deliverable |
 |-------|-----|-------------|
-| 0 | [phase-00-scaffold.md](phase-00-scaffold.md) | Workspace, Restate docker, ADRs |
-| 1 | [phase-01-llm-gateway.md](phase-01-llm-gateway.md) | DR Gateway HTTP client |
-| 2 | [phase-02-harness-core.md](phase-02-harness-core.md) | QueryLoop without Restate |
+| — | [architecture-extensibility.md](architecture-extensibility.md) | LLM + sandbox trait design |
+| 0 | [phase-00-scaffold.md](phase-00-scaffold.md) | Workspace, compose, deploy/ skeleton |
+| 1 | [phase-01-llm-providers.md](phase-01-llm-providers.md) | `LlmProvider` + DR + OpenAI adapters |
+| 2 | [phase-02-harness-core.md](phase-02-harness-core.md) | QueryLoop + `SandboxBackend` |
 | 3 | [phase-03-restate-session.md](phase-03-restate-session.md) | Session Virtual Object |
 | 4 | [phase-04-subagents.md](phase-04-subagents.md) | Worker services, spawn tool |
-| 5 | [phase-05-planner-judge.md](phase-05-planner-judge.md) | Planner + Judge services |
+| 5 | [phase-05-planner-judge.md](phase-05-planner-judge.md) | Planner + Judge |
 | 6 | [phase-06-parallel-dag.md](phase-06-parallel-dag.md) | DAG waves, fan-out |
 | 7 | [phase-07-mcp.md](phase-07-mcp.md) | MCP via rmcp |
-| 8 | [phase-08-production.md](phase-08-production.md) | OTel, Docker, CI |
+| 8 | [phase-08-production.md](phase-08-production.md) | OTel, images, CI |
 | 9 | [phase-09-hitl.md](phase-09-hitl.md) | Awakeables, approve/cancel |
+| 10 | [phase-10-gitops-k3d.md](phase-10-gitops-k3d.md) | Flux + k3d local cluster |
+
+## Dev vs integration paths
+
+| Path | Tools | Why |
+|------|-------|-----|
+| **Fast dev** | `docker compose` + `cargo run -- serve` | Iterate on harness logic without k8s |
+| **Integration** | `make cluster-up` (k3d + Flux) | Test GitOps manifests, sandbox in cluster |
+| **Production** | Flux → cloud cluster | Same overlays as local |
 
 ## Deferred to v2
 
-- HTTP API / web UI (Restate ingress is already HTTP)
-- A2A agent-to-agent protocol (internal Restate RPC for now)
-- Semantic memory (Mem0/Zep) — scratchpad + K/V sufficient for v1
-- Restate Cloud (local docker first; same code paths)
+- HTTP API / web UI
+- A2A protocol
+- Semantic memory (Mem0/Zep)
+- `KubernetesJobSandboxBackend` (planned; trait ready in v1)
+- Restate Cloud
 
 ## Global risks
 
 | Risk | Mitigation |
 |------|------------|
-| Restate Rust SDK churn | Pin version; track [compatibility table](https://github.com/restatedev/sdk-rust) |
-| DR Gateway cost on replay | Always `ctx.run()` for LLM calls |
-| Context rot | Compaction pipeline + scratchpad handoff |
-| Tool sprawl | ~12 built-in tools + explicit MCP; subagent allowlists |
+| Restate Rust SDK churn | Pin version; compatibility table in README |
+| LLM cost on replay | Always `ctx.run()` for provider calls |
+| Docker.sock in k3d worker | Local overlay only; prod uses K8s sandbox backend |
+| Context rot | Compaction + scratchpad handoff |
+| Provider config errors | Validate at startup; fail fast with clear message |
