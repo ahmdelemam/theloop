@@ -7,3 +7,13 @@ artifacts/
 .DS_Store
 .idea/
 .vscode/
+
+# Rust
+target/
+
+# Secrets & local config
+.env
+config/local/
+
+# Artifacts
+artifacts/

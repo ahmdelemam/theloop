@@ -1,0 +1,6 @@
+# Memory store (Phase 11).
+store: postgres             # postgres | sqlite | file | mem0 | zep
+postgres:
+  url_env: THE_LOOP_DATABASE_URL
+sqlite:
+  path: ./artifacts/memory.db

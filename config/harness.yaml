@@ -1,0 +1,11 @@
+# Loop limits & budgets (agent-loop-spec.md §11).
+limits:
+  max_turns: 50
+  max_total_tokens: 2_000_000
+  max_cost_usd: 10.0
+  max_duration_secs: 86400
+  max_parallel_tools: 8
+  turns_per_invocation: 10
+  max_stop_hook_retries: 3
+  doom_loop_warn: 3
+  doom_loop_stop: 5

@@ -1,0 +1,11 @@
+# LLM provider selection — swap backends without recompiling.
+# Env indirection only (*_env): secrets never live in git.
+provider: commandcode            # commandcode | openai_compatible
+
+commandcode:
+  api_url_env: COMMANDCODE_API_URL    # default: https://api.commandcode.ai/provider/v1
+  api_key_env: COMMANDCODE_API_KEY
+
+openai_compatible:
+  base_url: https://api.openai.com/v1
+  api_key_env: OPENAI_API_KEY

@@ -1,0 +1,12 @@
+# k3d cluster for the-loop integration tests (Phase 10).
+apiVersion: k3d.io/v1alpha5
+kind: Simple
+name: the-loop
+servers: 1
+agents: 2
+kubeAPI:
+  host: "127.0.0.1"
+  hostPort: "6445"
+options:
+  k3d:
+    wait: true

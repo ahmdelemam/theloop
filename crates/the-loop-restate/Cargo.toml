@@ -1,0 +1,15 @@
+[package]
+name = "the-loop-restate"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "the-loop-restate — the-loop agent harness"
+
+[dependencies]
+the-loop-types = { workspace = true }
+the-loop-harness = { workspace = true }
+the-loop-llm = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }

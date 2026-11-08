@@ -1,0 +1,41 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/the-loop-types",
+  "crates/the-loop-llm",
+  "crates/the-loop-sandbox",
+  "crates/the-loop-memory",
+  "crates/the-loop-harness",
+  "crates/the-loop-restate",
+  "crates/the-loop-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tracing = "0.1"
+thiserror = "2"
+anyhow = "1"
+async-trait = "0.1"
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+indexmap = { version = "2", features = ["serde"] }
+schemars = "1"
+
+the-loop-types = { path = "crates/the-loop-types" }
+the-loop-llm = { path = "crates/the-loop-llm" }
+the-loop-sandbox = { path = "crates/the-loop-sandbox" }
+the-loop-memory = { path = "crates/the-loop-memory" }
+the-loop-harness = { path = "crates/the-loop-harness" }
+the-loop-restate = { path = "crates/the-loop-restate" }
+
+[profile.release]
+lto = "thin"
+strip = "symbols"
