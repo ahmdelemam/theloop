@@ -1,17 +1,18 @@
 # Model registry — single source of truth (agent-loop-spec.md §12).
 # agents.yaml refers to aliases/roles, never raw provider ids.
+# Ids and context windows pinned from `the-loop models` (gateway catalog).
 models:
   main:
     provider: commandcode
-    id: gpt-5.5            # pin from `the-loop models` at build time
-    context_window: 200000
+    id: deepseek/deepseek-v4-pro
+    context_window: 1000000
     max_output_tokens: 16000
     supports: { tools: true, parallel_tool_calls: true, json_schema: true, reasoning: true, prompt_cache: true }
     price_per_mtok: { input: 3.0, cached_input: 0.3, output: 15.0 }
   fast:
-    provider: openai_compatible
-    id: gpt-5-mini
-    context_window: 400000
+    provider: commandcode
+    id: deepseek/deepseek-v4-flash
+    context_window: 1000000
     max_output_tokens: 32000
     supports: { tools: true, parallel_tool_calls: true, json_schema: true, reasoning: true, prompt_cache: true }
     price_per_mtok: { input: 0.25, cached_input: 0.025, output: 2.0 }

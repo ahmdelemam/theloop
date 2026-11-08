@@ -4,14 +4,20 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "the-loop-cli — the-loop agent harness"
+description = "the-loop-cli — the-loop agent harness CLI"
+
+[[bin]]
+name = "the-loop"
+path = "src/main.rs"
 
 [dependencies]
+clap = { version = "4", features = ["derive"] }
+anyhow = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
 the-loop-types = { workspace = true }
 the-loop-llm = { workspace = true }
 the-loop-harness = { workspace = true }
 the-loop-restate = { workspace = true }
 the-loop-memory = { workspace = true }
 the-loop-sandbox = { workspace = true }
-anyhow = { workspace = true }
-tracing = { workspace = true }

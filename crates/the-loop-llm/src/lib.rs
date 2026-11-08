@@ -1,7 +1,26 @@
-//! the-loop-llm: provider-agnostic LLM layer behind the `LlmProvider` trait.
+//! Provider-agnostic LLM layer.
 //!
-//! Adapters: CommandCode gateway (default) + OpenAI-compatible endpoints.
-//! Trait, request/response types, retry policy, and model registry land in Phase 1.
+//! The harness talks to models exclusively through [`LlmProvider`]; adapters
+//! translate canonical types to provider wire formats and back. Default
+//! adapter: [`adapters::CommandCodeProvider`] (OpenAI-compatible gateway).
 
-/// Placeholder removed as phases land. See `plans/phase-01-llm-providers.md`.
-pub fn placeholder() {}
+pub mod adapters;
+pub mod config;
+pub mod error;
+pub mod factory;
+pub mod models;
+pub mod provider;
+pub mod request;
+pub mod retry;
+pub mod structured;
+pub mod wire;
+
+pub use config::{CommandCodeConfig, LlmConfig, OpenAiCompatConfig};
+pub use error::{LlmError, LlmErrorKind};
+pub use factory::build_provider;
+pub use models::{ModelCaps, ModelEntry, ModelInfo, ModelRegistry, PricePerMtok, Roles};
+pub use provider::{DeltaSink, LlmProvider};
+pub use request::{ModelRequest, ReasoningEffort, ResponseFormat, ToolChoice, ToolSpecWire};
+pub use the_loop_types::{ContentBlock, Message, ModelResponse, StopReason, Usage};
+
+pub use adapters::mock::MockLlmProvider;

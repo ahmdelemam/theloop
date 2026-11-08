@@ -4,13 +4,22 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "the-loop-llm — the-loop agent harness"
+description = "the-loop-llm — provider-agnostic LLM layer (LlmProvider trait + adapters)"
 
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }
+serde_yaml = "0.9"
 thiserror = { workspace = true }
 tracing = { workspace = true }
 async-trait = { workspace = true }
 schemars = { workspace = true }
+tokio = { workspace = true }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+secrecy = "0.8"
+url = "2"
+httpdate = "1"
 the-loop-types = { workspace = true }
+
+[dev-dependencies]
+wiremock = "0.6"
