@@ -213,7 +213,7 @@ match verdict {
 | Workers | Faster/cheaper per YAML | High volume tool turns |
 | Judge | Same as planner or dedicated | Quality gate |
 
-DR docs: [different gateway models per node](https://docs.datarobot.com/latest/en/docs/agentic-ai/agentic-develop/agentic-llm-providers-metadata.html)
+CommandCode gateway: the catalog (`GET /models`) lists 96 models with per-model capabilities and context lengths — pin one id per role from `the-loop models`.
 
 Roles map to aliases in the single model registry `config/models.yaml` ([spec §12](agent-loop-spec.md)):
 

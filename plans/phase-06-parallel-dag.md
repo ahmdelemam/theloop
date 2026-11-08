@@ -231,7 +231,7 @@ Helps long-horizon task tracking without bloating chat history.
 
 | Risk | Mitigation |
 |------|------------|
-| Parallel workers overload DR Gateway | `max_parallel_workers` config (default 4) |
+| Parallel workers overload CommandCode gateway | `max_parallel_workers` config (default 4) |
 | DAG plan invalid | Planner validation + Judge revise |
 | Disk fill | Artifact TTL cleanup job (Phase 8) |
 

@@ -231,11 +231,11 @@ restate deployments register http://the-loop-worker.the-loop.svc:9080 --yes
 env:
   - name: THE_LOOP_CONFIG_DIR
     value: /etc/the-loop/config          # ConfigMap mount (llm.yaml, models.yaml, sandbox.yaml, ...)
-  - name: DATAROBOT_API_KEY
+  - name: COMMANDCODE_API_KEY
     valueFrom:
       secretKeyRef:
         name: the-loop-secrets
-        key: datarobot_api_key
+        key: commandcode_api_key
   - name: THE_LOOP_SANDBOX_BACKEND
     value: docker  # local overlay; production overlay patches to kubernetes
 volumeMounts:

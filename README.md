@@ -4,7 +4,7 @@ Production-grade Rust agent harness for long-running, multi-agent tasks.
 
 - **Harness runtime:** Rust (query loop, tools, permissions, context management)
 - **Durable execution:** [Restate](https://restate.dev)
-- **LLM:** Pluggable [`LlmProvider`](plans/architecture-extensibility.md) — [DataRobot LLM Gateway](https://docs.datarobot.com/en/docs/agentic-ai/genai-code/dr-llm-gateway.html) **default**; OpenAI-compatible and others via config
+- **LLM:** Pluggable [`LlmProvider`](plans/architecture-extensibility.md) — [CommandCode gateway](https://api.commandcode.ai/provider/v1) **default**; OpenAI-compatible and others via config
 - **Sandbox:** Pluggable [`SandboxBackend`](plans/architecture-extensibility.md) — **Docker default**; extensible to K8s Job / other runtimes
 - **Deploy:** [GitOps (Flux) + k3d](plans/phase-10-gitops-k3d.md) for local cluster parity with production
 - **Patterns:** Claude Code / Cursor / OpenAI Agents SDK harness standards (2026)

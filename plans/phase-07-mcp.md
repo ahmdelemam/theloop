@@ -6,7 +6,7 @@
 
 ## Goals
 
-Integrate **Model Context Protocol (MCP)** — industry standard for agent-to-tool connectivity (Claude native, Cursor, OpenAI SDK, DR agent templates).
+Integrate **Model Context Protocol (MCP)** — industry standard for agent-to-tool connectivity (Claude native, Cursor, OpenAI SDK, agent templates).
 
 ## Acceptance criteria
 
@@ -30,7 +30,7 @@ Integrate **Model Context Protocol (MCP)** — industry standard for agent-to-to
 | Claude Code | Native deepest integration; `assembleToolPool()` merges built-in + MCP |
 | Cursor | MCP + proprietary tools; Jira, Datadog, etc. |
 | OpenAI Agents SDK | Built-in MCP server tool calling |
-| DataRobot agents | MCP servers in agent template |
+| the-loop (target) | MCP tools via `rmcp` — Phase 7 |
 
 Protocols:
 - **MCP** — vertical: agent → tools/data ([spec](https://modelcontextprotocol.io))
@@ -216,7 +216,7 @@ Failed MCP server at startup: **warn and continue** if `optional: true`; **fail*
 ## Security
 
 - MCP stdio servers run as subprocess — same UID as worker; document risk in `docs/DECISIONS.md` (ADR-008). Prefer running stdio servers that touch the workspace **inside the session sandbox** (`docker exec` transport) so they see only the sandboxed files.
-- Env passed to MCP servers is an explicit allowlist per server — never inherit the worker env (`DATAROBOT_API_KEY`, DB URLs)
+- Env passed to MCP servers is an explicit allowlist per server — never inherit the worker env (`COMMANDCODE_API_KEY`, DB URLs)
 - Pin server versions (`uvx mcp-server-git==x.y`, `npx -y pkg@x.y`) — unpinned `npx -y` executes whatever is latest
 - OAuth 2.1 for remote servers (`rmcp` feature `auth`, MCP authorization spec) — Phase 7.1
 - Log every MCP call (server, tool, duration, is_error) as an OTel span

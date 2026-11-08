@@ -63,7 +63,7 @@ pub struct ModelResponse {
 
 ### Adapter mapping
 
-| Canonical | Chat Completions (DR Gateway, OpenAI-compatible) | OpenAI Responses API | Anthropic Messages (v2 adapter) |
+| Canonical | Chat Completions (CommandCode gateway, OpenAI-compatible) | OpenAI Responses API | Anthropic Messages (v2 adapter) |
 |-----------|--------------------------------------------------|----------------------|---------------------------------|
 | `ToolUse` | `tool_calls[].function` (args as JSON string) | `function_call` item | `tool_use` block |
 | `ToolResult` | `role: tool` message per call | `function_call_output` item | `tool_result` block in user msg |
@@ -464,8 +464,8 @@ Three places previously chose models (`agents.yaml`, Phase 5 `models.yaml`, Phas
 # config/models.yaml
 models:
   sonnet:
-    provider: datarobot
-    id: datarobot/anthropic/claude-sonnet-4-5-20250929   # pin from `the-loop models` at build time
+    provider: commandcode
+    id: gpt-5.5   # pin from `the-loop models` at build time
     context_window: 200000
     max_output_tokens: 16000
     supports: { tools: true, parallel_tool_calls: true, json_schema: true, reasoning: true, prompt_cache: true }
