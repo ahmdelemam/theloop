@@ -1,0 +1,305 @@
+//! Config loading (direct file reads; figment lands in Phase 8):
+//! `config/harness.yaml`, `config/sandbox.yaml`, `config/agents.yaml`,
+//! `config/prompts/{agent}.md`, AGENTS.md, and the skills index.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+use the_loop_llm::{ModelCaps, ModelRegistry, PricePerMtok};
+use the_loop_sandbox::{SandboxConfig, SandboxNetwork};
+
+use crate::error::HarnessError;
+use crate::limits::Limits;
+use crate::tools::skills::SkillsIndex;
+
+/// `config/harness.yaml` + `config/sandbox.yaml` + `config/agents.yaml`.
+#[derive(Debug, Clone)]
+pub struct HarnessConfig {
+    pub limits: Limits,
+    pub sandbox: SandboxConfig,
+    pub agents: AgentsYaml,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct AgentsYaml {
+    pub agents: BTreeMap<String, AgentProfileYaml>,
+}
+
+/// One entry of `config/agents.yaml` (spec §12: agents reference aliases,
+/// never raw model ids).
+#[derive(Debug, Clone, Deserialize)]
+pub struct AgentProfileYaml {
+    /// Model alias from `config/models.yaml`.
+    pub model: String,
+    pub system_prompt_file: String,
+    /// Tool allowlist; absent = all builtin tools.
+    #[serde(default)]
+    pub tools: Option<Vec<String>>,
+}
+
+/// Resolved agent profile: system prompt assembled once per session,
+/// byte-stable across turns (phase-02 plan).
+#[derive(Debug, Clone)]
+pub struct AgentProfile {
+    pub name: String,
+    pub model_alias: String,
+    pub model_id: String,
+    pub model_provider: String,
+    pub caps: ModelCaps,
+    /// Context window (tokens) — drives the stage-1 budget.
+    pub context_window: u64,
+    /// Max output tokens — caps request budgets and the truncation retry.
+    pub max_output_tokens: u32,
+    pub price: PricePerMtok,
+    pub system_prompt: String,
+    pub tools: Option<Vec<String>>,
+}
+
+/// Sandbox launch parameters the loop passes to `SandboxBackend::create`.
+#[derive(Debug, Clone)]
+pub struct SandboxLaunchConfig {
+    pub image: String,
+    pub network: SandboxNetwork,
+    pub workspace_mount: PathBuf,
+    pub memory_limit_mb: Option<i64>,
+    pub cpu_quota: Option<i64>,
+}
+
+/// Cap for AGENTS.md content in the system prompt (spec §6.3, ~32 KB).
+const AGENTS_MD_CAP: usize = 32 * 1024;
+
+impl HarnessConfig {
+    /// Load every harness config file under `repo_root/config`.
+    pub fn load(repo_root: &Path) -> Result<Self, HarnessError> {
+        let config_dir = repo_root.join("config");
+        let harness_yaml = std::fs::read_to_string(config_dir.join("harness.yaml"))
+            .map_err(|e| HarnessError::Config(format!("read config/harness.yaml: {e}")))?;
+        let sandbox_yaml = std::fs::read_to_string(config_dir.join("sandbox.yaml"))
+            .map_err(|e| HarnessError::Config(format!("read config/sandbox.yaml: {e}")))?;
+        let agents_yaml = std::fs::read_to_string(config_dir.join("agents.yaml"))
+            .map_err(|e| HarnessError::Config(format!("read config/agents.yaml: {e}")))?;
+
+        let mut limits: Limits = serde_yaml::from_str(&harness_yaml)
+            .map_err(|e| HarnessError::Config(format!("invalid harness.yaml: {e}")))?;
+        // serde defaults do not apply when the file omits nested keys — merge
+        // over the compiled-in defaults so missing fields keep spec values.
+        let merged = merge_limits(&Limits::default(), &limits);
+        limits = merged;
+
+        let sandbox: SandboxConfig = serde_yaml::from_str(&sandbox_yaml)
+            .map_err(|e| HarnessError::Config(format!("invalid sandbox.yaml: {e}")))?;
+        let agents: AgentsYaml = serde_yaml::from_str(&agents_yaml)
+            .map_err(|e| HarnessError::Config(format!("invalid agents.yaml: {e}")))?;
+        Ok(Self {
+            limits,
+            sandbox,
+            agents,
+        })
+    }
+
+    /// Resolve an agent profile: model alias → registry entry, system prompt
+    /// assembled once (base prompt + environment + AGENTS.md + skills index).
+    pub fn resolve_agent(
+        &self,
+        repo_root: &Path,
+        agent_name: &str,
+        registry: &ModelRegistry,
+        skills: &SkillsIndex,
+    ) -> Result<AgentProfile, HarnessError> {
+        let yaml = self
+            .agents
+            .agents
+            .get(agent_name)
+            .ok_or_else(|| HarnessError::Config(format!("unknown agent `{agent_name}`")))?;
+        let entry = registry
+            .resolve(&yaml.model)
+            .map_err(|e| HarnessError::Config(format!("agent {agent_name}: {e}")))?;
+
+        let base_prompt = std::fs::read_to_string(repo_root.join(&yaml.system_prompt_file))
+            .map_err(|e| HarnessError::Config(format!("read {}: {e}", yaml.system_prompt_file)))?;
+        let system_prompt = assemble_system_prompt(repo_root, &base_prompt, skills)?;
+
+        Ok(AgentProfile {
+            name: agent_name.to_string(),
+            model_alias: yaml.model.clone(),
+            model_id: entry.id.clone(),
+            model_provider: entry.provider.clone(),
+            caps: entry.supports.clone(),
+            context_window: entry.context_window,
+            max_output_tokens: entry.max_output_tokens,
+            price: entry.price_per_mtok,
+            system_prompt,
+            tools: yaml.tools.clone(),
+        })
+    }
+
+    pub fn sandbox_launch(&self) -> SandboxLaunchConfig {
+        SandboxLaunchConfig {
+            image: self.sandbox.docker.image.clone(),
+            network: self.sandbox.docker.network(),
+            workspace_mount: self.sandbox.local_fs.root.clone(),
+            memory_limit_mb: self.sandbox.docker.memory_limit_mb,
+            cpu_quota: self.sandbox.docker.cpu_quota,
+        }
+    }
+}
+
+/// Merge YAML limits over defaults (missing keys keep spec §11 values).
+fn merge_limits(default: &Limits, loaded: &Limits) -> Limits {
+    Limits {
+        max_turns: if loaded.max_turns == 0 {
+            default.max_turns
+        } else {
+            loaded.max_turns
+        },
+        max_total_tokens: if loaded.max_total_tokens == 0 {
+            default.max_total_tokens
+        } else {
+            loaded.max_total_tokens
+        },
+        max_cost_usd: if loaded.max_cost_usd == 0.0 {
+            default.max_cost_usd
+        } else {
+            loaded.max_cost_usd
+        },
+        max_duration_secs: if loaded.max_duration_secs == 0 {
+            default.max_duration_secs
+        } else {
+            loaded.max_duration_secs
+        },
+        max_parallel_tools: if loaded.max_parallel_tools == 0 {
+            default.max_parallel_tools
+        } else {
+            loaded.max_parallel_tools
+        },
+        turns_per_invocation: if loaded.turns_per_invocation == 0 {
+            default.turns_per_invocation
+        } else {
+            loaded.turns_per_invocation
+        },
+        max_stop_hook_retries: if loaded.max_stop_hook_retries == 0 {
+            default.max_stop_hook_retries
+        } else {
+            loaded.max_stop_hook_retries
+        },
+        doom_loop_warn: if loaded.doom_loop_warn == 0 {
+            default.doom_loop_warn
+        } else {
+            loaded.doom_loop_warn
+        },
+        doom_loop_stop: if loaded.doom_loop_stop == 0 {
+            default.doom_loop_stop
+        } else {
+            loaded.doom_loop_stop
+        },
+    }
+}
+
+/// System prompt assembly (once per session — phase-02 plan):
+/// base agent prompt + environment block + AGENTS.md (root + nested, capped)
+/// + skills index.
+fn assemble_system_prompt(
+    repo_root: &Path,
+    base_prompt: &str,
+    skills: &SkillsIndex,
+) -> Result<String, HarnessError> {
+    let mut out = String::new();
+    out.push_str(base_prompt.trim_end());
+    out.push_str("\n\n");
+
+    // Environment block (static for the session).
+    out.push_str("<environment>\n");
+    out.push_str(&format!("os: {}\n", std::env::consts::OS));
+    out.push_str("sandbox workdir: /workspace\n");
+    let is_git = repo_root.join(".git").exists();
+    out.push_str(&format!(
+        "host repo: {} (git {})\n",
+        repo_root.display(),
+        if is_git { "yes" } else { "no" }
+    ));
+    out.push_str("</environment>\n\n");
+
+    // AGENTS.md: root + nested, capped.
+    let agents_md = collect_agents_md(repo_root)?;
+    if !agents_md.is_empty() {
+        out.push_str("<project instructions>\n");
+        let capped: String = agents_md.chars().take(AGENTS_MD_CAP).collect();
+        out.push_str(&capped);
+        out.push_str("\n</project instructions>\n\n");
+    }
+
+    // Skills index: name + description only (~50-100 tokens each, spec §6.3).
+    out.push_str("<skills>\n");
+    for (name, entry) in skills.entries() {
+        out.push_str(&format!("- {name}: {}\n", entry.description));
+    }
+    out.push_str("</skills>\n");
+    out.push_str(
+        "Use the load_skill tool to read a skill's full body when it is relevant to the task.\n",
+    );
+    Ok(out)
+}
+
+/// Root AGENTS.md plus nested ones (closest first), deterministic order.
+fn collect_agents_md(repo_root: &Path) -> Result<String, HarnessError> {
+    let mut found: Vec<PathBuf> = Vec::new();
+    let root_file = repo_root.join("AGENTS.md");
+    if root_file.is_file() {
+        found.push(root_file);
+    }
+    for entry in walkdir::WalkDir::new(repo_root)
+        .max_depth(4)
+        .follow_links(false)
+        .into_iter()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_type().is_file() && e.file_name() == "AGENTS.md")
+    {
+        let p = entry.path().to_path_buf();
+        if p != repo_root.join("AGENTS.md") && !found.contains(&p) {
+            found.push(p);
+        }
+    }
+    found.sort(); // deterministic
+    let mut out = String::new();
+    for path in found {
+        let content = std::fs::read_to_string(&path)
+            .map_err(|e| HarnessError::Config(format!("read {}: {e}", path.display())))?;
+        if !out.is_empty() {
+            out.push_str("\n---\n");
+        }
+        out.push_str(&format!("// {}\n", path.display()));
+        out.push_str(&content);
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loads_repo_config() {
+        // The real repo config must load (startup validation gate).
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let cfg = HarnessConfig::load(&repo_root).unwrap();
+        assert!(cfg.limits.max_turns > 0);
+        assert_eq!(cfg.sandbox.backend, "docker");
+
+        let registry = ModelRegistry::from_file(repo_root.join("config/models.yaml")).unwrap();
+        let skills = SkillsIndex::load(repo_root.join("config/skills")).unwrap();
+        let agent = cfg
+            .resolve_agent(&repo_root, "main", &registry, &skills)
+            .unwrap();
+        assert!(!agent.system_prompt.is_empty());
+        assert!(agent.system_prompt.contains("main agent"));
+        assert!(agent.system_prompt.contains("<environment>"));
+        assert!(agent.system_prompt.contains("<skills>"));
+        assert!(!agent.model_id.is_empty());
+    }
+}

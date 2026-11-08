@@ -4,14 +4,28 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "the-loop-harness — the-loop agent harness"
+description = "the-loop-harness — QueryLoop, tools, permissions, context pipeline (phase 2)"
 
 [dependencies]
 the-loop-types = { workspace = true }
 the-loop-llm = { workspace = true }
 the-loop-sandbox = { workspace = true }
 serde = { workspace = true }
+serde_json = { workspace = true }
+serde_yaml = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 async-trait = { workspace = true }
 tokio = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true }
+indexmap = { workspace = true }
+globset = { workspace = true }
+walkdir = { workspace = true }
+regex = { workspace = true }
+sha2 = { workspace = true }
+futures = { workspace = true }
+jsonschema = "0.28"
+
+[dev-dependencies]
+tempfile = { workspace = true }

@@ -1,6 +1,26 @@
-//! the-loop-sandbox: pluggable sandboxed execution behind `SandboxBackend`.
+//! the-loop-sandbox: pluggable sandboxed execution behind [`SandboxBackend`].
 //!
-//! Docker default, local_fs for tests. Phase 2.
+//! - [`DockerSandboxBackend`] — default; real isolation via bollard (Docker
+//!   HTTP API), one container per session with a deterministic name
+//!   `tl-{session_id}-{agent_id}` (architecture-extensibility.md,
+//!   agent-loop-spec §8 get-or-create semantics).
+//! - [`LocalFsSandboxBackend`] — dev/test fallback; path-traversal and symlink
+//!   escape checks still apply (phase-02 plan).
+//!
+//! The harness talks to sandboxes exclusively through the trait; tools never
+//! touch the Docker API directly (architecture-extensibility.md §Sandbox).
 
-/// Placeholder removed as phases land. See `plans/phase-02-harness-core.md`.
-pub fn placeholder() {}
+pub mod backend;
+pub mod docker;
+pub mod factory;
+pub mod local_fs;
+
+pub use backend::{
+    ExecResult, ExecSpec, SandboxBackend, SandboxCreateOptions, SandboxError, SandboxHandle,
+    SandboxNetwork,
+};
+pub use docker::DockerSandboxBackend;
+pub use factory::{
+    DockerSandboxConfig, LocalFsSandboxConfig, SandboxConfig, build_sandbox_backend,
+};
+pub use local_fs::LocalFsSandboxBackend;

@@ -4,11 +4,19 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "the-loop-sandbox — the-loop agent harness"
+description = "the-loop-sandbox — pluggable sandboxed execution behind SandboxBackend (Docker default, local_fs for tests)"
 
 [dependencies]
 serde = { workspace = true }
+serde_yaml = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 async-trait = { workspace = true }
 tokio = { workspace = true }
+futures-util = { workspace = true }
+bytes = { workspace = true }
+bollard = { workspace = true }
+tar = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

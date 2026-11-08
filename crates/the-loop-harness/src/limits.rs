@@ -1,0 +1,143 @@
+//! Limits & budgets (spec §4, §11) — `config/harness.yaml` schema.
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use the_loop_llm::PricePerMtok;
+
+use crate::state::LoopState;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Limits {
+    pub max_turns: u32,
+    pub max_total_tokens: u64,
+    pub max_cost_usd: f64,
+    pub max_duration_secs: u64,
+    pub max_parallel_tools: usize,
+    pub turns_per_invocation: u32,
+    pub max_stop_hook_retries: u32,
+    pub doom_loop_warn: u32,
+    pub doom_loop_stop: u32,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_turns: 50,
+            max_total_tokens: 2_000_000,
+            max_cost_usd: 10.0,
+            max_duration_secs: 86_400,
+            max_parallel_tools: 8,
+            turns_per_invocation: 10,
+            max_stop_hook_retries: 3,
+            doom_loop_warn: 3,
+            doom_loop_stop: 5,
+        }
+    }
+}
+
+/// Why the loop wrapped up (spec §4 table).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopTrigger {
+    MaxTurns,
+    MaxTotalTokens,
+    MaxCostUsd,
+    MaxDuration,
+    DoomLoop,
+}
+
+impl StopTrigger {
+    pub fn describe(&self) -> &'static str {
+        match self {
+            StopTrigger::MaxTurns => "maximum turn count reached",
+            StopTrigger::MaxTotalTokens => "token budget exhausted",
+            StopTrigger::MaxCostUsd => "cost budget exhausted",
+            StopTrigger::MaxDuration => "time budget exhausted",
+            StopTrigger::DoomLoop => "same tool calls repeated too many times",
+        }
+    }
+}
+
+impl Limits {
+    /// Hard-ceiling check at the top of each turn (spec §4). `now` comes from
+    /// `rt.now()` so replays are deterministic.
+    pub fn check(
+        &self,
+        st: &LoopState,
+        now: DateTime<Utc>,
+        price: &PricePerMtok,
+    ) -> Option<StopTrigger> {
+        if st.doom.is_stopped() {
+            return Some(StopTrigger::DoomLoop);
+        }
+        if st.turn >= self.max_turns {
+            return Some(StopTrigger::MaxTurns);
+        }
+        if st.total_tokens() >= self.max_total_tokens {
+            return Some(StopTrigger::MaxTotalTokens);
+        }
+        let cost = price.cost_usd(
+            st.usage.input_tokens,
+            st.usage.cached_input_tokens,
+            st.usage.output_tokens,
+        );
+        if cost >= self.max_cost_usd {
+            return Some(StopTrigger::MaxCostUsd);
+        }
+        let elapsed = now.signed_duration_since(st.started_at).num_seconds();
+        if elapsed >= self.max_duration_secs as i64 {
+            return Some(StopTrigger::MaxDuration);
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state(turn: u32, tokens: u64) -> LoopState {
+        let mut st = LoopState::new("s", "a", Utc::now());
+        st.turn = turn;
+        st.usage.input_tokens = tokens;
+        st
+    }
+
+    #[test]
+    fn checks_each_budget() {
+        let price = PricePerMtok {
+            input: 3.0,
+            cached_input: 0.3,
+            output: 15.0,
+        };
+        let limits = Limits {
+            max_turns: 10,
+            max_total_tokens: 2_000_000,
+            max_cost_usd: 1.0,
+            max_duration_secs: 3600,
+            ..Default::default()
+        };
+        let now = Utc::now();
+
+        let mut st = state(0, 0);
+        assert_eq!(limits.check(&st, now, &price), None);
+
+        st.turn = 10;
+        assert_eq!(limits.check(&st, now, &price), Some(StopTrigger::MaxTurns));
+        st.turn = 5;
+
+        st.usage.input_tokens = 2_000_000;
+        assert_eq!(
+            limits.check(&st, now, &price),
+            Some(StopTrigger::MaxTotalTokens)
+        );
+        st.usage.input_tokens = 0;
+
+        // 400k input tokens at $3/Mtok = $1.2 ≥ $1.0 budget.
+        st.usage.input_tokens = 400_000;
+        assert_eq!(
+            limits.check(&st, now, &price),
+            Some(StopTrigger::MaxCostUsd)
+        );
+    }
+}
