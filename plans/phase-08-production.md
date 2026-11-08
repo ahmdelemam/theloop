@@ -37,9 +37,9 @@ OpenAI agents query their own traces (LogQL) to verify PRs — aspirational for 
 
 Restate integrations: [Langfuse](https://docs.restate.dev/ai/ecosystem-integrations/langfuse), [Arize Phoenix](https://docs.restate.dev/ai/ecosystem-integrations/arize-phoenix)
 
-### DataRobot external agent monitoring
+### External agent monitoring
 
-Optional: OTel export compatible with [DR external agent monitoring](https://docs.datarobot.com) — instrument spans with `session_id`, `agent_type`, `model`, token usage from DR response `usage` field.
+Optional: OTel export to a vendor of choice (Langfuse / Arize Phoenix have Restate integrations) — instrument spans with `session_id`, `agent_type`, `model`, token usage from the gateway response `usage` field.
 
 ---
 
@@ -111,7 +111,7 @@ Load order: `config/*.yaml` (dir from `THE_LOOP_CONFIG_DIR`, default `./config`)
 
 Convenience env aliases kept from `.env.example`: `THE_LOOP_LLM_PROVIDER` → `llm.provider`, `THE_LOOP_SANDBOX_BACKEND` → `sandbox.backend`, `THE_LOOP_MEMORY_STORE` → `memory.store`.
 
-**Why one format (YAML) and no `datarobot` field in `AppConfig`:** earlier drafts mixed TOML defaults with YAML provider files and hard-coded DR config, contradicting the pluggable `LlmProvider`. Startup validates cross-references (agent → model alias → provider; agent tool allowlists → registered tools) and fails fast.
+**Why one format (YAML) and no provider-specific field in `AppConfig`:** earlier drafts mixed TOML defaults with YAML provider files and a hard-coded gateway config, contradicting the pluggable `LlmProvider`. Startup validates cross-references (agent → model alias → provider; agent tool allowlists → registered tools) and fails fast.
 
 **Why figment:** 12-factor layering; secrets only via env (`*_env` indirection), never in files.
 
@@ -144,8 +144,8 @@ On platform-limit violation: `TerminalError` with a clear message (no Restate re
 | LLM returns invalid JSON after 3 tries | Terminal |
 | Permission denied | Terminal |
 | Guardrail exceeded | Terminal |
-| DR 401 auth | Terminal |
-| DR 429 after client retries | Transient (Restate retries) |
+| CommandCode 401 auth | Terminal |
+| CommandCode 429 after client retries | Transient (Restate retries) |
 
 Reference: [Restate error handling](https://docs.restate.dev/ai/patterns/error-handling)
 
@@ -192,8 +192,8 @@ services:
   worker:
     build: .
     environment:
-      - DATAROBOT_API_KEY
-      - DATAROBOT_API_URL
+      - COMMANDCODE_API_KEY
+      - COMMANDCODE_API_URL
       - RESTATE_INGRESS_URL=http://restate:8080
     depends_on: [restate]
     ports: ["9080:9080"]
@@ -219,7 +219,7 @@ jobs:
       - run: cargo test --workspace
 ```
 
-**No live DR API in CI** — all tests use wiremock/mocks.
+**No live gateway API in CI** — all tests use wiremock/mocks.
 
 ---
 

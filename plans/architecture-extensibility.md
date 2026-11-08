@@ -4,26 +4,26 @@
 
 ## Why extensibility matters
 
-A production harness must not hard-code vendors. Teams use different LLM backends (DataRobot gateway, direct OpenAI, Azure, Ollama for dev) and different isolation runtimes (Docker today, Kubernetes+gVisor, E2B, Modal tomorrow).
+A production harness must not hard-code vendors. Teams use different LLM backends (CommandCode gateway, direct OpenAI, Azure, Ollama for dev) and different isolation runtimes (Docker today, Kubernetes+gVisor, E2B, Modal tomorrow).
 
 **Principle:** The harness (`QueryLoop`, tools, permissions) depends on **traits**, not concrete HTTP clients or container runtimes. Configuration selects implementations at startup — same pattern OpenAI Agents SDK uses for “bring your own model” and Codex uses for sandbox backends.
 
 This follows the **ports and adapters** (hexagonal) architecture:
 - **Ports** = `LlmProvider`, `SandboxBackend`, `MemoryStore` traits
-- **Adapters** = `DatarobotGatewayProvider`, `DockerSandboxBackend`, `PostgresMemoryStore`, …
+- **Adapters** = `CommandCodeProvider`, `DockerSandboxBackend`, `PostgresMemoryStore`, …
 
 ---
 
 ## LLM provider abstraction
 
-### Why a trait, not a single DR client
+### Why a trait, not a single gateway client
 
 | Reason | Explanation |
 |--------|-------------|
-| **Org default vs local dev** | Production uses DR LLM Gateway for governance; developers may use Ollama or OpenAI directly offline. |
-| **OpenAI-compatible ecosystem** | DR Gateway, LiteLLM, Azure OpenAI, vLLM all speak the same chat/completions shape — one adapter covers many backends. |
+| **Org default vs local dev** | Production uses the CommandCode gateway for governance; developers may use Ollama or OpenAI directly offline. |
+| **OpenAI-compatible ecosystem** | CommandCode gateway, LiteLLM, Azure OpenAI, vLLM all speak the same chat/completions shape — one adapter covers many backends. |
 | **Testability** | `MockLlmProvider` in unit tests without wiremock. |
-| **Per-agent routing** | Planner on Claude-via-DR, worker on GPT-via-direct — config-driven, not code forks. |
+| **Per-agent routing** | Planner on Claude-via-CommandCode, worker on GPT-via-direct — config-driven, not code forks. |
 
 ### Port: `LlmProvider`
 
@@ -32,7 +32,7 @@ This follows the **ports and adapters** (hexagonal) architecture:
 
 #[async_trait]
 pub trait LlmProvider: Send + Sync + std::fmt::Debug {
-    /// Stable id for logs and metrics, e.g. "datarobot", "openai_compatible"
+    /// Stable id for logs and metrics, e.g. "commandcode", "openai_compatible"
     fn id(&self) -> &str;
 
     /// One canonical model turn (provider-neutral messages, tools, stop reason, usage).
@@ -50,13 +50,13 @@ pub trait LlmProvider: Send + Sync + std::fmt::Debug {
 
 **Why canonical request/response types (not raw Chat Completions JSON):** reasoning items and thinking blocks must round-trip between tool turns, and Chat Completions cannot carry them. See [agent-loop-spec.md §2](agent-loop-spec.md).
 
-**Why `list_models` default empty:** Direct OpenAI has `/models`; DR has `/catalog`; Ollama uses config-only model names.
+**Why `list_models` default empty:** Direct OpenAI and the CommandCode gateway both expose `/models`; Ollama uses config-only model names.
 
 ### Adapters (implementations)
 
 | Adapter | When to use | Why we build it |
 |---------|-------------|-----------------|
-| **`DatarobotGatewayProvider`** | Default for DataRobot org deployments | Governance, catalog, existing `.env` credentials |
+| **`CommandCodeProvider`** | Default gateway for org deployments | Governance, unified billing, catalog of approved models |
 | **`OpenAiCompatibleProvider`** | OpenAI, Azure OpenAI, LiteLLM proxy, local vLLM | Single HTTP client; `base_url` + `api_key` config |
 | **`OllamaProvider`** | Local dev without cloud keys | Thin wrapper over `OpenAiCompatibleProvider` with Ollama defaults |
 
@@ -69,7 +69,7 @@ Future (v2, no code change to harness): `AnthropicNativeProvider` if native Mess
 
 pub fn build_provider(config: &LlmConfig) -> Result<Arc<dyn LlmProvider>, LlmError> {
     match config.provider_type.as_str() {
-        "datarobot" => Ok(Arc::new(DatarobotGatewayProvider::new(&config.datarobot)?)),
+        "commandcode" => Ok(Arc::new(CommandCodeProvider::new(&config.commandcode)?)),
         "openai_compatible" => Ok(Arc::new(OpenAiCompatibleProvider::new(&config.openai_compatible)?)),
         other => Err(LlmError::UnknownProvider(other.into())),
     }
@@ -82,14 +82,14 @@ pub fn build_provider(config: &LlmConfig) -> Result<Arc<dyn LlmProvider>, LlmErr
 
 ```yaml
 # Default provider for all agents unless overridden in agents.yaml
-provider: datarobot  # datarobot | openai_compatible
+provider: commandcode  # commandcode | openai_compatible
 
-datarobot:
-  api_url_env: DATAROBOT_API_URL      # why env: secrets not in git
-  api_key_env: DATAROBOT_API_KEY
+commandcode:
+  api_url_env: COMMANDCODE_API_URL      # why env: secrets not in git
+  api_key_env: COMMANDCODE_API_KEY
   # Resolved URLs:
-  #   catalog: {api_url}/genai/llmgw/catalog/
-  #   chat:    {api_url}/genai/llmgw/chat/completions
+  #   catalog: {api_url}/models
+  #   chat:    {api_url}/chat/completions
 
 openai_compatible:
   base_url: https://api.openai.com/v1
@@ -290,7 +290,7 @@ flowchart TB
   SandboxFactory --> Tools
   MemoryFactory --> Tools
   MemoryFactory --> QueryLoop
-  QueryLoop -->|dyn LlmProvider| DR[DR Gateway]
+  QueryLoop -->|dyn LlmProvider| CC[CommandCode gateway]
   QueryLoop -->|dyn LlmProvider| OAI[OpenAI compatible]
   Tools -->|dyn SandboxBackend| Docker[Docker]
   Tools -->|dyn SandboxBackend| LocalFs[Local FS]
@@ -304,7 +304,7 @@ flowchart TB
 |-------|-----|---------|--------|
 | Unit tests | `MockLlmProvider` | `LocalFsSandboxBackend` | `FileMemoryStore` |
 | Integration | `wiremock` | `DockerSandboxBackend` | testcontainers Postgres |
-| k3d cluster | DR or mock gateway | Docker or K8s Job | Postgres in cluster |
+| k3d cluster | CommandCode or mock gateway | Docker or K8s Job | Postgres in cluster |
 
 ---
 
@@ -314,7 +314,7 @@ Canonical ADR list (all phase docs use these numbers):
 
 - **ADR-001:** Rust for harness runtime
 - **ADR-002:** Restate for durable execution (+ SDK/server version matrix)
-- **ADR-003:** LLM via `LlmProvider` trait; DR gateway as default adapter, not sole implementation
+- **ADR-003:** LLM via `LlmProvider` trait; CommandCode gateway as default adapter, not sole implementation
 - **ADR-004:** Sandbox via `SandboxBackend` trait; Docker default; local FS for tests only
 - **ADR-005:** GitOps (Flux) + k3d — [phase-10-gitops-k3d.md](phase-10-gitops-k3d.md)
 - **ADR-006:** Memory via `MemoryStore` trait; Postgres+pgvector default; Mem0/Zep optional — [phase-11-agent-memory.md](phase-11-agent-memory.md)

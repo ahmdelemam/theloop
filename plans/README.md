@@ -38,7 +38,7 @@ flowchart LR
 | Principle | Document |
 |-----------|----------|
 | One loop, errors as observations, cache-stable context, replay-safe effects | [agent-loop-spec.md](agent-loop-spec.md) |
-| Pluggable LLM (`LlmProvider`) — DR Gateway default | [architecture-extensibility.md](architecture-extensibility.md), [phase-01-llm-providers.md](phase-01-llm-providers.md) |
+| Pluggable LLM (`LlmProvider`) — CommandCode gateway default | [architecture-extensibility.md](architecture-extensibility.md), [phase-01-llm-providers.md](phase-01-llm-providers.md) |
 | Pluggable sandbox (`SandboxBackend`) — Docker default | [architecture-extensibility.md](architecture-extensibility.md), [phase-02-harness-core.md](phase-02-harness-core.md) |
 | Tiered agent memory (`MemoryStore`) — Postgres default | [phase-11-agent-memory.md](phase-11-agent-memory.md) |
 | GitOps + k3d for local/production parity | [phase-10-gitops-k3d.md](phase-10-gitops-k3d.md) |
@@ -84,7 +84,7 @@ flowchart LR
 
 - [Restate AI patterns](https://docs.restate.dev/ai)
 - [Restate Rust SDK](https://docs.restate.dev/develop/rust)
-- [DataRobot LLM Gateway](https://docs.datarobot.com/en/docs/agentic-ai/genai-code/dr-llm-gateway.html)
+- [CommandCode gateway](https://api.commandcode.ai/provider/v1)
 - [Flux CD](https://fluxcd.io/flux/get-started/)
 - [k3d](https://k3d.io/)
 - [MCP Rust SDK (rmcp)](https://github.com/modelcontextprotocol/rust-sdk)

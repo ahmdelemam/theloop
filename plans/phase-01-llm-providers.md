@@ -8,12 +8,12 @@
 
 ## Goals
 
-Build a **provider-agnostic LLM layer** behind the `LlmProvider` trait. **DataRobot LLM Gateway** is the **default** adapter for org deployments; **OpenAI-compatible** and other backends are selectable via config without code changes.
+Build a **provider-agnostic LLM layer** behind the `LlmProvider` trait. **CommandCode gateway** is the **default** adapter for org deployments; **OpenAI-compatible** and other backends are selectable via config without code changes.
 
 ## Acceptance criteria
 
 - [ ] `LlmProvider` trait over **canonical types** (`ModelRequest` / `ModelResponse` with content blocks, `StopReason`, `Usage`) — see [agent-loop-spec.md §2](agent-loop-spec.md)
-- [ ] `DatarobotGatewayProvider` — default; uses DR catalog + chat/completions
+- [ ] `CommandCodeProvider` — default; uses gateway `/models` catalog + chat/completions
 - [ ] `OpenAiCompatibleProvider` — any OpenAI-shaped API (OpenAI, Azure, LiteLLM, Ollama)
 - [ ] `build_provider(&LlmConfig)` factory from `config/llm.yaml`
 - [ ] `config/models.yaml` registry (aliases, roles, context window, capabilities, prices) — agents reference aliases ([spec §12](agent-loop-spec.md))
@@ -24,34 +24,34 @@ Build a **provider-agnostic LLM layer** behind the `LlmProvider` trait. **DataRo
 
 ---
 
-## Why trait-based providers (not DR-only)
+## Why trait-based providers (not CommandCode-only)
 
 | Requirement | How trait helps |
 |-------------|-----------------|
-| DataRobot as org default | `DatarobotGatewayProvider` selected in `llm.yaml` |
-| Local dev without DR | Switch to `openai_compatible` + Ollama |
+| CommandCode gateway as org default | `CommandCodeProvider` selected in `llm.yaml` |
+| Local dev without gateway keys | Switch to `openai_compatible` + Ollama |
 | Future Azure / Bedrock | New adapter crate module; harness unchanged |
 | Unit tests | `MockLlmProvider` — no HTTP |
-| Per-agent models | DR docs recommend different models per node — config only |
+| Per-agent models | Gateway catalog lists many model families — config only |
 
 OpenAI Agents SDK separates “model” from “runtime”; we separate **provider adapter** from **harness**.
 
 ---
 
-## Research: DataRobot LLM Gateway (default adapter)
+## Research: CommandCode gateway (default adapter)
 
-Docs: [Use the DataRobot LLM gateway](https://docs.datarobot.com/en/docs/agentic-ai/genai-code/dr-llm-gateway.html)
+API: [CommandCode gateway](https://api.commandcode.ai/provider/v1) — OpenAI-compatible chat completions plus a model catalog.
 
 | Endpoint | Method | Purpose |
 |----------|--------|---------|
-| `{DATAROBOT_API_URL}/genai/llmgw/catalog/` | GET | Active models |
-| `{DATAROBOT_API_URL}/genai/llmgw/chat/completions` | POST | Chat (OpenAI-compatible) |
+| `{COMMANDCODE_API_URL}/models` | GET | Active models |
+| `{COMMANDCODE_API_URL}/chat/completions` | POST | Chat (OpenAI-compatible) |
 
-**Why DR remains default:** Governance, unified billing, catalog of approved models for enterprise.
+**Why CommandCode remains default:** Governance, unified billing, catalog of approved models for enterprise.
 
-**Auth:** `Authorization: Bearer {DATAROBOT_API_KEY}` from env (never committed).
+**Auth:** `Authorization: Bearer {COMMANDCODE_API_KEY}` from env (never committed).
 
-Model IDs: `datarobot/<provider>/<model>`.
+Model IDs: as listed by `GET /models` (e.g. `gpt-5.5`, `deepseek/deepseek-v4-flash`). 85 of 96 gateway models speak `/chat/completions`; the rest are `/messages`-only (v2 adapter).
 
 ---
 
@@ -74,7 +74,7 @@ Same JSON request/response as OpenAI chat completions. Works with:
 | Encrypted reasoning items | Responses API only (`include: ["reasoning.encrypted_content"]`, `store: false`) | Stateless + durable history in Restate |
 | Thinking blocks with signatures | Anthropic Messages only | Claude extended thinking across tool calls |
 
-v1 ships Chat Completions adapters (DR Gateway speaks this shape). Because the harness stores canonical `ContentBlock::Reasoning`, a **`OpenAiResponsesProvider`** (v1.1) and **`AnthropicMessagesProvider`** (v2) are additive adapters, not a history-format migration.
+v1 ships Chat Completions adapters (CommandCode gateway speaks this shape). Because the harness stores canonical `ContentBlock::Reasoning`, a **`OpenAiResponsesProvider`** (v1.1) and **`AnthropicMessagesProvider`** (v2) are additive adapters, not a history-format migration.
 
 ---
 
@@ -95,10 +95,10 @@ crates/the-loop-llm/
     ├── models.rs            # ModelRegistry from config/models.yaml (caps, prices, roles, fallbacks)
     ├── retry.rs             # bounded backoff honoring Retry-After
     ├── wire/
-    │   └── chat_completions.rs  # canonical <-> OpenAI chat JSON (shared by DR + OpenAI-compatible)
+    │   └── chat_completions.rs  # canonical <-> OpenAI chat JSON (shared by CommandCode + OpenAI-compatible)
     └── adapters/
         ├── mod.rs
-        ├── datarobot.rs     # DatarobotGatewayProvider
+        ├── commandcode.rs   # CommandCodeProvider
         ├── openai_compat.rs # OpenAiCompatibleProvider
         └── mock.rs          # MockLlmProvider (test)
 ```
@@ -114,7 +114,7 @@ crates/the-loop-llm/
 | `async-trait` | `LlmProvider` async methods |
 | `wiremock` | Dev-dep; mock HTTP per provider |
 
-**Why no `openai` crate:** Adapters are thin; we control retries, tracing, and DR-specific catalog URL.
+**Why no `openai` crate:** Adapters are thin; we control retries, tracing, and the gateway-specific catalog URL.
 
 ### `LlmProvider` trait
 
@@ -143,26 +143,26 @@ pub struct ModelRequest {
 }
 ```
 
-**Why `complete` (not `chat_completions`):** the trait describes a canonical turn; "chat completions" is one wire format. `embed` lives here so Phase 11 can reuse provider auth/routing (DR Gateway exposes embeddings too).
+**Why `complete` (not `chat_completions`):** the trait describes a canonical turn; "chat completions" is one wire format. `embed` lives here so Phase 11 can reuse provider auth/routing (CommandCode gateway exposes embeddings too).
 
 **Error classification drives retries:** `RateLimited`/`Transient` → adapter retries (max 2) then Restate retries; `Auth`/`BadRequest` → terminal; `ContextOverflow` → the loop forces compaction and retries once.
 
-### `DatarobotGatewayProvider`
+### `CommandCodeProvider`
 
 ```rust
-pub struct DatarobotGatewayProvider {
+pub struct CommandCodeProvider {
     http: Client,
-    api_base: String,  // {DATAROBOT_API_URL}/genai/llmgw
+    api_base: String,  // {COMMANDCODE_API_URL}/genai/llmgw
     token: String,
 }
 
-impl DatarobotGatewayProvider {
+impl CommandCodeProvider {
     pub fn from_env() -> Result<Self, LlmError> { /* ... */ }
 }
 
 #[async_trait]
-impl LlmProvider for DatarobotGatewayProvider {
-    fn id(&self) -> &'static str { "datarobot" }
+impl LlmProvider for CommandCodeProvider {
+    fn id(&self) -> &'static str { "commandcode" }
 
     async fn list_models(&self) -> Result<Vec<ModelInfo>, LlmError> {
         // GET {api_base}/catalog/ — filter isActive
@@ -192,7 +192,7 @@ pub struct OpenAiCompatibleProvider {
 ```rust
 pub fn build_provider(cfg: &LlmConfig) -> Result<Arc<dyn LlmProvider>, LlmError> {
     match cfg.provider.as_str() {
-        "datarobot" => Ok(Arc::new(DatarobotGatewayProvider::new(&cfg.datarobot)?)),
+        "commandcode" => Ok(Arc::new(CommandCodeProvider::new(&cfg.commandcode)?)),
         "openai_compatible" => Ok(Arc::new(OpenAiCompatibleProvider::new(&cfg.openai_compatible)?)),
         p => Err(LlmError::UnknownProvider(p.into())),
     }
@@ -202,11 +202,11 @@ pub fn build_provider(cfg: &LlmConfig) -> Result<Arc<dyn LlmProvider>, LlmError>
 ### `config/llm.yaml`
 
 ```yaml
-provider: datarobot
+provider: commandcode
 
-datarobot:
-  api_url_env: DATAROBOT_API_URL
-  api_key_env: DATAROBOT_API_KEY
+commandcode:
+  api_url_env: COMMANDCODE_API_URL
+  api_key_env: COMMANDCODE_API_KEY
 
 openai_compatible:
   base_url: https://api.openai.com/v1
@@ -264,8 +264,8 @@ pub async fn complete_structured<T: DeserializeOwned + JsonSchema>(
 
 | Test | Provider |
 |------|----------|
-| `datarobot_lists_active_models` | wiremock catalog |
-| `datarobot_chat_bearer_auth` | wiremock completions |
+| `commandcode_lists_models` | wiremock catalog |
+| `commandcode_chat_bearer_auth` | wiremock completions |
 | `openai_compat_ollama_shape` | wiremock with Ollama-like paths |
 | `factory_selects_provider` | config parsing |
 | `mock_provider_scripted_responses` | unit |

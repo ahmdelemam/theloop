@@ -1,7 +1,7 @@
 # Master Plan — the-loop Rust Agent Harness
 
 > **Status:** Planning  
-> **Stack:** Rust + Restate + **pluggable LLM providers** (DR Gateway default) + **pluggable sandboxes** (Docker default)  
+> **Stack:** Rust + Restate + **pluggable LLM providers** (CommandCode gateway default) + **pluggable sandboxes** (Docker default)  
 > **Deploy:** GitOps (Flux) + **k3d** local cluster  
 > **Interface:** CLI first (`serve | run | status | cancel | approve | models`)
 
@@ -13,7 +13,7 @@ Extensibility design: [architecture-extensibility.md](architecture-extensibility
 
 ## What we are building
 
-**the-loop** is a **harness** — the runtime OS around the model. The model comes from a configurable **`LlmProvider`** (DataRobot LLM Gateway by default); the harness owns tool dispatch, **sandboxed execution**, subagent isolation, context budgets, permissions, durable state, hooks, and observability.
+**the-loop** is a **harness** — the runtime OS around the model. The model comes from a configurable **`LlmProvider`** (CommandCode gateway by default); the harness owns tool dispatch, **sandboxed execution**, subagent isolation, context budgets, permissions, durable state, hooks, and observability.
 
 This matches how **Claude Code**, **Cursor**, and **OpenAI Agents SDK** are architected in 2026: the model is commodity; the harness determines reliability.
 
@@ -63,7 +63,7 @@ flowchart TB
   end
 
   subgraph adapters [Adapters config-selected]
-    DR[DR Gateway]
+    CC[CommandCode gateway]
     OAI[OpenAI compatible]
     Docker[Docker sandbox]
     PG[Postgres memory]
@@ -77,7 +77,7 @@ flowchart TB
   ToolReg --> SandboxPort
   QueryLoop --> MemoryPort
   MemoryPort --> PG
-  LlmPort --> DR
+  LlmPort --> CC
   LlmPort --> OAI
   SandboxPort --> Docker
   ToolReg --> WorkerSvc
@@ -90,7 +90,7 @@ flowchart TB
 |--------|-----------|
 | Rust | Harness is systems code: permissions, sandbox, hooks. Compile-time state machines, single binary, no GC pauses. |
 | Restate | Durable journal for LLM/tool/subagent steps. Virtual Objects for per-session state. Awakeables for HITL. |
-| **`LlmProvider` trait** | DR Gateway default; swap to OpenAI/Ollama/Azure via `config/llm.yaml` — no harness rewrite. |
+| **`LlmProvider` trait** | CommandCode gateway default; swap to OpenAI/Ollama/Azure via `config/llm.yaml` — no harness rewrite. |
 | **`SandboxBackend` trait** | Docker default; extend to K8s Job / E2B / Modal via config — tools unchanged. |
 | **`MemoryStore` trait** | Postgres+pgvector default; Mem0/Zep optional; JIT `recall` tools |
 | **GitOps + k3d** | Same manifests local and prod; Flux reconciles git → cluster. |
@@ -130,7 +130,7 @@ the-loop/
 | — | [agent-loop-spec.md](agent-loop-spec.md) | **Normative loop contract** (messages, stop conditions, tools, caching, durability) |
 | — | [architecture-extensibility.md](architecture-extensibility.md) | LLM + sandbox + memory traits |
 | 0 | [phase-00-scaffold.md](phase-00-scaffold.md) | Workspace, compose, deploy/ skeleton |
-| 1 | [phase-01-llm-providers.md](phase-01-llm-providers.md) | `LlmProvider` + DR + OpenAI adapters |
+| 1 | [phase-01-llm-providers.md](phase-01-llm-providers.md) | `LlmProvider` + CommandCode + OpenAI adapters |
 | 2 | [phase-02-harness-core.md](phase-02-harness-core.md) | QueryLoop + `SandboxBackend` |
 | 3 | [phase-03-restate-session.md](phase-03-restate-session.md) | Session Virtual Object |
 | 4 | [phase-04-subagents.md](phase-04-subagents.md) | Worker services, spawn tool |

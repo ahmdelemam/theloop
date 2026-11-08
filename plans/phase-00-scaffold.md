@@ -114,7 +114,7 @@ Each crate gets minimal `lib.rs` / `main.rs` with `pub fn placeholder() {}` so `
 | Crate | Type | Why separate |
 |-------|------|--------------|
 | `the-loop-types` | lib | Canonical messages, events, state types — shared without circular deps |
-| `the-loop-llm` | lib | `LlmProvider` trait + adapters (DR default) + model registry |
+| `the-loop-llm` | lib | `LlmProvider` trait + adapters (CommandCode default) + model registry |
 | `the-loop-sandbox` | lib | `SandboxBackend` trait + Docker/local adapters |
 | `the-loop-memory` | lib | `MemoryStore` trait + adapters (Phase 11; stub now so the layout is final) |
 | `the-loop-harness` | lib | Core loop without Restate dependency |
@@ -143,7 +143,7 @@ brew install restatedev/tap/restate
 
 ### `.env.example`
 
-Already present at repo root (`.env.example`): `THE_LOOP_LLM_PROVIDER`, DR / OpenAI-compatible keys, `THE_LOOP_SANDBOX_BACKEND`, `THE_LOOP_SANDBOX_IMAGE`, `RESTATE_INGRESS_URL`, `THE_LOOP_ARTIFACTS_DIR`, memory store + DB URL, `RUST_LOG`.
+Already present at repo root (`.env.example`): `THE_LOOP_LLM_PROVIDER`, CommandCode / OpenAI-compatible keys, `THE_LOOP_SANDBOX_BACKEND`, `THE_LOOP_SANDBOX_IMAGE`, `RESTATE_INGRESS_URL`, `THE_LOOP_ARTIFACTS_DIR`, memory store + DB URL, `RUST_LOG`.
 
 These `THE_LOOP_*` names are the canonical aliases; Phase 8 maps them into figment (`THE_LOOP__SECTION__KEY` for everything else). Phase 10 manifests use the same names.
 
@@ -159,13 +159,13 @@ ADR template for every non-obvious choice:
 **Consequences:** ...
 ```
 
-Seed ADR-001 (Rust), ADR-002 (Restate + version matrix), ADR-003 (pluggable LLM — DR default), ADR-004 (pluggable sandbox — Docker default), ADR-005 (GitOps + k3d), ADR-007 (single agent loop over `AgentRuntime` — [agent-loop-spec.md](agent-loop-spec.md)). Full numbering: [architecture-extensibility.md § ADRs](architecture-extensibility.md).
+Seed ADR-001 (Rust), ADR-002 (Restate + version matrix), ADR-003 (pluggable LLM — CommandCode gateway default), ADR-004 (pluggable sandbox — Docker default), ADR-005 (GitOps + k3d), ADR-007 (single agent loop over `AgentRuntime` — [agent-loop-spec.md](agent-loop-spec.md)). Full numbering: [architecture-extensibility.md § ADRs](architecture-extensibility.md).
 
 ### `AGENTS.md`
 
 Project-level instructions for agents working in this repo (keep it short — it is loaded into every session's system prompt):
 - Build/test commands: `cargo build --workspace`, `cargo test --workspace`, `cargo clippy --workspace -- -D warnings`
-- LLM access only through the `LlmProvider` trait (DR Gateway is the default adapter — never call a vendor SDK directly)
+- LLM access only through the `LlmProvider` trait (CommandCode gateway is the default adapter — never call a vendor SDK directly)
 - Loop behavior must conform to `plans/agent-loop-spec.md`; no second loop implementation
 - No `Utc::now()` / `Uuid::new_v4()` / `HashMap` iteration in loop or handler code paths (determinism)
 - Never commit secrets
@@ -175,10 +175,10 @@ Project-level instructions for agents working in this repo (keep it short — it
 ### `config/llm.yaml` (stub)
 
 ```yaml
-provider: datarobot
-datarobot:
-  api_url_env: DATAROBOT_API_URL
-  api_key_env: DATAROBOT_API_KEY
+provider: commandcode
+commandcode:
+  api_url_env: COMMANDCODE_API_URL
+  api_key_env: COMMANDCODE_API_KEY
 openai_compatible:
   base_url: https://api.openai.com/v1
   api_key_env: OPENAI_API_KEY
