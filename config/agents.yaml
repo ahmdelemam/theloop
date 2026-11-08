@@ -1,0 +1,5 @@
+# Agent definitions. Subagents added in Phase 4.
+agents:
+  main:
+    model: main             # alias from config/models.yaml
+    system_prompt_file: config/prompts/main.md

@@ -1,0 +1,10 @@
+# Fast dev path: Restate server only; the worker runs on the host.
+#   docker compose up -d && cargo run -p the-loop-cli -- serve
+services:
+  restate:
+    image: docker.restate.dev/restatedev/restate:1.6
+    ports:
+      - "8080:8080"   # ingress — CLI invokes handlers here
+      - "9070:9070"   # admin UI — invocations, journals, cancel
+    extra_hosts:
+      - "host.docker.internal:host-gateway"

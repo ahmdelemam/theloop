@@ -33,9 +33,17 @@ All implementation plans live in [`plans/`](plans/):
 | Fast iteration | `docker compose up` + `cargo run -- serve` | Harness / LLM development |
 | GitOps integration | `make cluster-up` (k3d + Flux) | Validate K8s manifests, sandbox in cluster |
 
+## Quick start
+
+```bash
+docker compose up -d --wait   # Restate: ingress :8080, admin :9070
+cargo build --workspace
+```
+
 ## Status
 
-Planning phase — see `plans/` before implementation begins.
+Phase 0 scaffold landed — crates, config stubs, and local Restate via compose.
+Implementation follows `plans/` phase by phase, one PR per phase.
 
 ## Repository
 

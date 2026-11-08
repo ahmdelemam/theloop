@@ -1,0 +1,70 @@
+# Architecture Decision Records
+
+Template:
+
+```
+## ADR-NNN: <title>
+**Status:** Accepted | Proposed | Superseded by ADR-MMM
+**Context:** ...
+**Decision:** ...
+**Consequences:** ...
+```
+
+## ADR-001: Rust over Python for the harness runtime
+**Status:** Accepted
+**Context:** The harness owns permissions, sandbox dispatch, context budgets,
+hooks, and durability — systems code with concurrency and low-latency demands.
+**Decision:** Implement the harness runtime in Rust as a Cargo workspace of
+focused crates (types / llm / sandbox / memory / harness / restate / cli).
+**Consequences:** Compile-time state machines, single static binary, no GC
+pauses; slower iteration than Python, mitigated by crate-level test isolation.
+
+## ADR-002: Restate for durable execution, with a pinned version matrix
+**Status:** Accepted
+**Context:** LLM/tool/subagent steps must survive crashes and be replayable
+without re-executing side effects.
+**Decision:** Restate as the outer durability layer: Session Virtual Object,
+Awakeables for HITL, `ctx.run` around every provider call. Pin the server
+image (1.6) and the Rust SDK version in a compatibility table (README).
+**Consequences:** Journal growth must be managed per turn (spec §8); the Rust
+SDK churn risk is mitigated by keeping `the-loop-restate` the only crate that
+depends on it.
+
+## ADR-003: Pluggable LLM via `LlmProvider`; CommandCode gateway as default
+**Status:** Accepted
+**Context:** Providers change (governance, cost, local dev); the harness must
+not be rewritten when they do.
+**Decision:** A `LlmProvider` trait over canonical types. Default adapter is
+the CommandCode gateway (OpenAI-compatible: `/chat/completions` + `/models`);
+any OpenAI-shaped endpoint is selectable via `config/llm.yaml` with no code
+change.
+**Consequences:** Canonical message model required up front; per-provider
+quirks isolated in adapters; embeddings not available via the gateway
+(route through `openai_compatible` or a dedicated embedder in Phase 11).
+
+## ADR-004: Pluggable sandbox via `SandboxBackend`; Docker default
+**Status:** Accepted
+**Context:** Tools must run isolated from the harness host; isolation backends
+vary by environment (Docker locally, K8s Jobs in prod).
+**Decision:** `SandboxBackend` trait; `DockerSandboxBackend` default,
+`LocalFsBackend` for tests. Egress off by default (spec §13).
+**Consequences:** Tools target the trait, not Docker; prod parity through the
+k3d local cluster.
+
+## ADR-005: GitOps + k3d for deploy parity
+**Status:** Accepted
+**Context:** Compose validates services but not Kubernetes manifests, sandbox
+RBAC, or Flux reconciliation.
+**Decision:** Flux reconciles `deploy/` into a k3d cluster locally; production
+uses the same overlays. Compose remains the fast dev path.
+**Consequences:** Two integration surfaces maintained (compose + k3d); the
+same manifests exercise both, so drift is caught locally.
+
+## ADR-007: One agent loop over `AgentRuntime`
+**Status:** Accepted
+**Context:** Multiple loop implementations diverge (CLI vs Restate vs evals).
+**Decision:** A single `QueryLoop::drive` over an `AgentRuntime` trait
+(`InMemoryRuntime` for tests, `RestateRuntime` for prod) — normative contract
+in `plans/agent-loop-spec.md`.
+**Consequences:** Every runtime change lands in one place; spec conformance
+tests (spec §14) run against both runtimes.

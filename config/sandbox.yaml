@@ -1,0 +1,9 @@
+# Sandbox backend selection.
+backend: docker             # docker | local_fs
+
+docker:
+  image: ghcr.io/ahmdelemam/the-loop-sandbox:latest
+  network: isolated         # no egress by default (spec §13)
+
+local_fs:
+  root: ./artifacts
