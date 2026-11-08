@@ -6,10 +6,15 @@
 
 pub mod events;
 pub mod message;
+pub mod session;
 
 pub use events::{AgentEvent, RiskLevel, SubagentStatus, TaskStatus};
 pub use message::{
     ContentBlock, ImageSource, Message, ModelResponse, Role, StopReason, ToolResultPart, Usage,
+};
+pub use session::{
+    EVENT_RING_CAP, EventRing, LoopStateHeader, PendingApprovalWire, RingEntry, RunOverrides,
+    SandboxHandleWire, SendResponse, StatusResponse, TodoWire, TurnSummary, UserMessage,
 };
 
 /// Placeholder removed as phases land. See `plans/` for the type layout.

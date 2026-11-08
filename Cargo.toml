@@ -39,6 +39,12 @@ bytes = "1"
 bollard = "0.18"
 tar = "0.4"
 tempfile = "3"
+# Restate SDK — pinned per ADR-002 (server 1.6 matrix: sdk-rust 0.7–0.12 ✅).
+# 0.12 is the newest sdk-rust the README matrix lists as compatible with
+# server 1.6; features needing Restate >= 1.7 (typed ingress clients,
+# /restate/ routes, scope/limit keys) are NOT used in this workspace.
+restate-sdk = { version = "=0.12.0" }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 
 the-loop-types = { path = "crates/the-loop-types" }
 the-loop-llm = { path = "crates/the-loop-llm" }

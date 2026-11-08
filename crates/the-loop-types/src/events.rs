@@ -7,25 +7,65 @@ use serde::{Deserialize, Serialize};
 
 use crate::message::Usage;
 
-/// Lifecycle status of a run (spec §4 final-status column).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Lifecycle status of a run (spec §4 final-status column). `Idle` is the
+/// default for a session with no submission yet (phase-03 plan §state layout);
+/// `AwaitingApproval` is reserved for Phase 9 approvals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TaskStatus {
+    /// No user message submitted yet.
+    #[default]
+    Idle,
     Pending,
     Running,
+    AwaitingApproval,
     Done,
     Incomplete,
     Failed,
     Cancelled,
 }
 
+impl std::fmt::Display for TaskStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}",
+            match self {
+                TaskStatus::Idle => "idle",
+                TaskStatus::Pending => "pending",
+                TaskStatus::Running => "running",
+                TaskStatus::AwaitingApproval => "awaiting_approval",
+                TaskStatus::Done => "done",
+                TaskStatus::Incomplete => "incomplete",
+                TaskStatus::Failed => "failed",
+                TaskStatus::Cancelled => "cancelled",
+            }
+        )
+    }
+}
+
 /// Approval risk level for [`AgentEvent::ApprovalRequested`] (spec §10).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RiskLevel {
+    #[default]
     Low,
     Medium,
     High,
+}
+
+impl std::fmt::Display for RiskLevel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}",
+            match self {
+                RiskLevel::Low => "low",
+                RiskLevel::Medium => "medium",
+                RiskLevel::High => "high",
+            }
+        )
+    }
 }
 
 /// How a subagent finished (spec §10; spawning lands in Phase 4).
@@ -35,6 +75,20 @@ pub enum SubagentStatus {
     Completed,
     Failed,
     Cancelled,
+}
+
+impl std::fmt::Display for SubagentStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}",
+            match self {
+                SubagentStatus::Completed => "completed",
+                SubagentStatus::Failed => "failed",
+                SubagentStatus::Cancelled => "cancelled",
+            }
+        )
+    }
 }
 
 /// Bounded event stream fed to the CLI watcher (spec §10).

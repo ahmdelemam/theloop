@@ -7,6 +7,7 @@ license.workspace = true
 description = "the-loop-sandbox — pluggable sandboxed execution behind SandboxBackend (Docker default, local_fs for tests)"
 
 [dependencies]
+the-loop-types = { workspace = true }
 serde = { workspace = true }
 serde_yaml = { workspace = true }
 thiserror = { workspace = true }
