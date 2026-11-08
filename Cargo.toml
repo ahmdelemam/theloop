@@ -28,6 +28,17 @@ chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 indexmap = { version = "2", features = ["serde"] }
 schemars = "1"
+serde_yaml = "0.9"
+globset = "0.4"
+walkdir = "2"
+regex = "1"
+sha2 = "0.10"
+futures = "0.3"
+futures-util = "0.3"
+bytes = "1"
+bollard = "0.18"
+tar = "0.4"
+tempfile = "3"
 
 the-loop-types = { path = "crates/the-loop-types" }
 the-loop-llm = { path = "crates/the-loop-llm" }

@@ -1,0 +1,219 @@
+//! Loop state: messages, usage, todos, file-read ledger, doom-loop detector
+//! (phase-02 plan; agent-loop-spec §3/§8).
+//!
+//! Determinism: every collection that reaches prompts or persisted state uses
+//! ordered maps (`BTreeMap`/`Vec`), never `HashMap` iteration (spec §8).
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
+use chrono::{DateTime, Utc};
+use sha2::{Digest, Sha256};
+use the_loop_types::{Message, TaskStatus, Usage};
+
+use crate::limits::Limits;
+use crate::tools::ToolUse;
+
+/// One todo entry (write_todos tool, rendered into the tail reminder).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TodoItem {
+    pub text: String,
+    /// `pending` | `in_progress` | `done`.
+    pub status: String,
+}
+
+/// Shared, interior-mutable todo list: the loop owns [`LoopState::todos`] and
+/// syncs it through the `ToolContext` for each batch.
+#[derive(Debug, Clone, Default)]
+pub struct TodosCell(Arc<Mutex<Vec<TodoItem>>>);
+
+impl TodosCell {
+    pub fn new(items: Vec<TodoItem>) -> Self {
+        Self(Arc::new(Mutex::new(items)))
+    }
+
+    pub fn set(&self, items: Vec<TodoItem>) {
+        *self.0.lock().expect("todos lock poisoned") = items;
+    }
+
+    pub fn get(&self) -> Vec<TodoItem> {
+        self.0.lock().expect("todos lock poisoned").clone()
+    }
+}
+
+/// Stale-read guard: `read_file` records the content hash of every file it
+/// returns; `edit_file`/`write_file` reject edits when the on-disk hash no
+/// longer matches the model's last read (phase-02 plan risks table).
+#[derive(Debug, Clone, Default)]
+pub struct FileReadLedger(Arc<Mutex<BTreeMap<String, String>>>);
+
+impl FileReadLedger {
+    pub fn record(&self, path: &str, hash: &str) {
+        self.0
+            .lock()
+            .expect("file-read ledger lock poisoned")
+            .insert(path.to_string(), hash.to_string());
+    }
+
+    /// Last recorded hash for `path`, if any.
+    pub fn hash(&self, path: &str) -> Option<String> {
+        self.0
+            .lock()
+            .expect("file-read ledger lock poisoned")
+            .get(path)
+            .cloned()
+    }
+
+    /// sha256 of raw bytes, hex-encoded.
+    pub fn digest(content: &[u8]) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(content);
+        format!("{:x}", hasher.finalize())
+    }
+}
+
+/// Detects "same tool calls every turn" loops (spec §4: warn at
+/// `doom_loop_warn`, wrap up at `doom_loop_stop`).
+#[derive(Debug, Clone, Default)]
+pub struct DoomLoopDetector {
+    prev: Option<Vec<(String, u64)>>,
+    streak: u32,
+    warned: bool,
+    stopped: bool,
+}
+
+/// FNV-1a 64-bit over the canonical JSON of a value — deterministic across
+/// runs and replays (spec §8; never `std` `Hasher` defaults with random keys).
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in bytes {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// Verdict of observing one turn's tool uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DoomVerdict {
+    None,
+    /// Repeated `doom_loop_warn` times — inject a warning message.
+    Warn,
+    /// Repeated `doom_loop_stop` times — wrap up.
+    Stop,
+}
+
+impl DoomLoopDetector {
+    pub fn is_stopped(&self) -> bool {
+        self.stopped
+    }
+
+    pub fn streak(&self) -> u32 {
+        self.streak
+    }
+
+    pub fn observe(&mut self, uses: &[ToolUse], limits: &Limits) -> DoomVerdict {
+        if self.stopped {
+            return DoomVerdict::Stop;
+        }
+        if uses.is_empty() {
+            return DoomVerdict::None;
+        }
+        let signature: Vec<(String, u64)> = uses
+            .iter()
+            .map(|u| {
+                let json = serde_json::to_string(&u.input).unwrap_or_default();
+                (u.name.clone(), fnv1a64(json.as_bytes()))
+            })
+            .collect();
+        let repeated = self.prev.as_ref() == Some(&signature);
+        self.prev = Some(signature);
+        if repeated {
+            self.streak += 1;
+        } else {
+            self.streak = 1;
+            self.warned = false;
+        }
+        if self.streak >= limits.doom_loop_stop {
+            self.stopped = true;
+            DoomVerdict::Stop
+        } else if self.streak >= limits.doom_loop_warn && !self.warned {
+            self.warned = true;
+            DoomVerdict::Warn
+        } else {
+            DoomVerdict::None
+        }
+    }
+}
+
+/// Mutable state of one agent loop run (spec §3).
+#[derive(Debug, Clone)]
+pub struct LoopState {
+    pub session_id: String,
+    pub agent_id: String,
+    /// Conversation history. The system prompt is NOT a message here — it is
+    /// frozen separately in [`LoopState::system_prompt`] and sent as the
+    /// request `system` field (cache-stable prefix, spec §6.1).
+    pub messages: Vec<Message>,
+    /// Turn number each message was appended at (parallel to `messages`).
+    pub message_turn: Vec<u32>,
+    /// Frozen once per session; byte-stable across turns.
+    pub system_prompt: String,
+    pub status: TaskStatus,
+    pub turn: u32,
+    /// Cumulative usage across all LLM calls.
+    pub usage: Usage,
+    /// Input tokens of the last LLM call (provider-reported; spec §6.2).
+    pub last_input_tokens: u64,
+    /// `messages.len()` at the last LLM call (delta estimate window).
+    pub last_call_len: usize,
+    pub todos: Vec<TodoItem>,
+    pub file_reads: FileReadLedger,
+    /// Session start time, taken from `rt.now()` (deterministic).
+    pub started_at: DateTime<Utc>,
+    pub stop_hook_retries: u32,
+    pub doom: DoomLoopDetector,
+    /// Truncation retry bookkeeping (spec §4 MaxTokens row).
+    pub max_tokens_retry: u8,
+    /// Turn at which tool results were last cleared (stage 2 cadence).
+    pub last_clear_turn: u32,
+}
+
+impl LoopState {
+    pub fn new(
+        session_id: impl Into<String>,
+        agent_id: impl Into<String>,
+        now: DateTime<Utc>,
+    ) -> Self {
+        Self {
+            session_id: session_id.into(),
+            agent_id: agent_id.into(),
+            messages: Vec::new(),
+            message_turn: Vec::new(),
+            system_prompt: String::new(),
+            status: TaskStatus::Pending,
+            turn: 0,
+            usage: Usage::default(),
+            last_input_tokens: 0,
+            last_call_len: 0,
+            todos: Vec::new(),
+            file_reads: FileReadLedger::default(),
+            started_at: now,
+            stop_hook_retries: 0,
+            doom: DoomLoopDetector::default(),
+            max_tokens_retry: 0,
+            last_clear_turn: 0,
+        }
+    }
+
+    /// Append a message, recording its turn (used by stage-2 clearing).
+    pub fn push(&mut self, msg: Message) {
+        self.message_turn.push(self.turn);
+        self.messages.push(msg);
+    }
+
+    /// Cumulative input+output tokens (spec §11 budget).
+    pub fn total_tokens(&self) -> u64 {
+        self.usage.input_tokens + self.usage.cached_input_tokens + self.usage.output_tokens
+    }
+}

@@ -4,8 +4,10 @@
 //! session state, budget/cost types, and the model registry types.
 //! No dependencies on IO crates — everything else depends on this, never the reverse.
 
+pub mod events;
 pub mod message;
 
+pub use events::{AgentEvent, RiskLevel, SubagentStatus, TaskStatus};
 pub use message::{
     ContentBlock, ImageSource, Message, ModelResponse, Role, StopReason, ToolResultPart, Usage,
 };

@@ -36,12 +36,12 @@ mod tests {
     #[test]
     fn factory_rejects_unknown_provider() {
         let cfg = LlmConfig {
-            provider: "datarobot".into(),
+            provider: "nosuchprovider".into(),
             ..Default::default()
         };
         let err = build_provider(&cfg).unwrap_err();
         assert!(
-            err.message.contains("unknown provider `datarobot`"),
+            err.message.contains("unknown provider `nosuchprovider`"),
             "{}",
             err.message
         );

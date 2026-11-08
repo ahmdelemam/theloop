@@ -1,0 +1,378 @@
+//! `QueryLoop::drive` — the ONE agent loop (spec §3). Phase 3's
+//! `RestateRuntime` plugs into this same generic function; there is never a
+//! second loop implementation.
+
+use std::sync::Arc;
+
+use the_loop_sandbox::{SandboxCreateOptions, SandboxNetwork};
+use the_loop_types::{
+    AgentEvent, ContentBlock, Message, ModelResponse, StopReason, TaskStatus, Usage,
+};
+
+use crate::artifacts::ArtifactStore;
+use crate::config::{AgentProfile, HarnessConfig, SandboxLaunchConfig};
+use crate::context::ContextPipeline;
+use crate::error::HarnessError;
+use crate::hooks::{HookRegistry, StopDecision};
+use crate::limits::{Limits, StopTrigger};
+use crate::permissions::{PermissionMode, PermissionPolicy};
+use crate::runtime::AgentRuntime;
+use crate::state::{DoomVerdict, LoopState};
+use crate::tools::registry::ToolRegistry;
+use crate::tools::spec::{ToolResult, ToolUse};
+
+/// Final answer of a `Done` run.
+#[derive(Debug, Clone)]
+pub struct FinalAnswer {
+    pub text: String,
+    pub turns: u32,
+    pub usage: Usage,
+}
+
+/// Budget-stop wrap-up result (spec §4: usable, not failed).
+#[derive(Debug, Clone)]
+pub struct WrapUp {
+    pub summary: String,
+    pub trigger: StopTrigger,
+}
+
+/// How a drive ended (phase-02 plan).
+#[derive(Debug, Clone)]
+pub enum RunOutcome {
+    Done(FinalAnswer),
+    Incomplete(WrapUp),
+    Failed(String),
+    Cancelled,
+    Yielded,
+}
+
+/// The harness loop: tools + permissions + hooks + context (phase-02 plan).
+pub struct QueryLoop {
+    pub registry: Arc<ToolRegistry>,
+    pub permissions: Arc<PermissionPolicy>,
+    pub hooks: Arc<HookRegistry>,
+    pub context: ContextPipeline,
+    pub agent: AgentProfile,
+    pub limits: Limits,
+    pub sandbox: SandboxLaunchConfig,
+}
+
+impl QueryLoop {
+    /// Build a loop from the repo config (`config/`), resolving the named
+    /// agent through the model registry (spec §12).
+    pub fn from_config(
+        repo_root: &std::path::Path,
+        agent_name: &str,
+        artifacts: Arc<dyn ArtifactStore>,
+    ) -> Result<Self, HarnessError> {
+        let cfg = HarnessConfig::load(repo_root)?;
+        let registry = the_loop_llm::ModelRegistry::from_file(repo_root.join("config/models.yaml"))
+            .map_err(|e| HarnessError::Config(e.to_string()))?;
+        let skills = crate::tools::skills::SkillsIndex::load(repo_root.join("config/skills"))?;
+        let agent = cfg.resolve_agent(repo_root, agent_name, &registry, &skills)?;
+        let tool_registry = ToolRegistry::builtin(Arc::new(skills));
+        let permissions = Arc::new(PermissionPolicy::new(PermissionMode::Default));
+        let context = ContextPipeline::new(
+            &agent.caps,
+            agent.context_window,
+            agent.max_output_tokens,
+            cfg.limits.clone(),
+            artifacts,
+        );
+        let limits = cfg.limits.clone();
+        let sandbox = cfg.sandbox_launch();
+        Ok(Self {
+            registry: Arc::new(tool_registry),
+            permissions,
+            hooks: Arc::new(HookRegistry::new()),
+            context,
+            agent,
+            limits,
+            sandbox,
+        })
+    }
+
+    /// Construct a loop directly (tests).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        registry: Arc<ToolRegistry>,
+        permissions: Arc<PermissionPolicy>,
+        hooks: Arc<HookRegistry>,
+        context: ContextPipeline,
+        agent: AgentProfile,
+        limits: Limits,
+        sandbox: SandboxLaunchConfig,
+    ) -> Self {
+        Self {
+            registry,
+            permissions,
+            hooks,
+            context,
+            agent,
+            limits,
+            sandbox,
+        }
+    }
+
+    /// Session start: create the sandbox (get-or-create, spec §8), freeze the
+    /// system prompt into state, run `session_start` hooks.
+    pub async fn start_session<R: AgentRuntime>(
+        &self,
+        rt: &R,
+        st: &mut LoopState,
+    ) -> Result<(), HarnessError> {
+        let opts = SandboxCreateOptions {
+            session_id: st.session_id.clone(),
+            agent_id: Some(st.agent_id.clone()),
+            image: self.sandbox.image.clone(),
+            workspace_mount: self.sandbox.workspace_mount.clone(),
+            env: std::collections::BTreeMap::new(),
+            network: self.sandbox.network,
+            memory_limit_mb: self.sandbox.memory_limit_mb,
+            cpu_quota: self.sandbox.cpu_quota,
+        };
+        let handle = rt.sandbox_backend().create(opts).await?;
+        rt.attach_sandbox(handle);
+        st.system_prompt = self.agent.system_prompt.clone();
+        st.started_at = rt.now();
+        st.status = TaskStatus::Running;
+        self.hooks.on_session_start(st).await?;
+        Ok(())
+    }
+
+    /// Submit a user message (runs `user_prompt_submit` hooks).
+    pub async fn submit_user<R: AgentRuntime>(
+        &self,
+        rt: &R,
+        st: &mut LoopState,
+        mut msg: Message,
+    ) -> Result<(), HarnessError> {
+        self.hooks.on_user_prompt_submit(&mut msg).await?;
+        let _ = rt;
+        st.push(msg);
+        Ok(())
+    }
+
+    /// The turn algorithm (spec §3 reference pseudocode).
+    pub async fn drive<R: AgentRuntime>(
+        &self,
+        rt: &R,
+        st: &mut LoopState,
+    ) -> Result<RunOutcome, HarnessError> {
+        loop {
+            rt.drain_inbox(st).await?;
+
+            // Budget / doom-loop ceilings → tool-less wrap-up (spec §4).
+            if let Some(trigger) = self.limits.check(st, rt.now(), &self.agent.price) {
+                return self.wrap_up(rt, st, trigger).await;
+            }
+
+            rt.emit(AgentEvent::TurnStarted { turn: st.turn });
+            let req = self.context.prepare(st, &self.registry, &self.agent)?;
+            let resp = rt.llm(&format!("llm.turn.{}", st.turn), req).await?;
+            st.usage.add(&resp.usage);
+            st.last_input_tokens = resp.usage.total_input();
+            st.last_call_len = st.messages.len();
+            let text_preview = resp
+                .message
+                .text()
+                .unwrap_or("")
+                .chars()
+                .take(200)
+                .collect();
+            st.push(resp.message.clone());
+            rt.emit(AgentEvent::AssistantMessage {
+                turn: st.turn,
+                text_preview,
+            });
+            rt.emit(AgentEvent::Usage {
+                turn: st.turn,
+                usage: resp.usage,
+                cost_usd: self.agent.price.cost_usd(
+                    resp.usage.input_tokens,
+                    resp.usage.cached_input_tokens,
+                    resp.usage.output_tokens,
+                ),
+            });
+
+            match resp.stop_reason {
+                StopReason::ToolUse => {
+                    st.max_tokens_retry = 0;
+                    let uses: Vec<ToolUse> = resp
+                        .message
+                        .content
+                        .iter()
+                        .filter_map(|b| match b {
+                            ContentBlock::ToolUse { .. } => Some(ToolUse::from(b)),
+                            _ => None,
+                        })
+                        .collect();
+                    let results = self
+                        .registry
+                        .execute_batch(
+                            rt,
+                            st,
+                            &uses,
+                            &self.permissions,
+                            &self.hooks,
+                            self.limits.max_parallel_tools,
+                        )
+                        .await?;
+                    st.push(Message::tool_results(
+                        results.into_iter().map(|r| r.to_block()).collect(),
+                    ));
+                    if !uses.is_empty() {
+                        match st.doom.observe(&uses, &self.limits) {
+                            DoomVerdict::Warn => st.push(Message::user(
+                                "You have repeated the same tool calls 3 times in a row. \
+                                 Change your approach.",
+                            )),
+                            DoomVerdict::Stop => {} // limits.check wraps up next iteration
+                            DoomVerdict::None => {}
+                        }
+                    }
+                }
+                StopReason::EndTurn => {
+                    st.max_tokens_retry = 0;
+                    match self.hooks.on_stop(st).await? {
+                        StopDecision::Allow => {
+                            return Ok(self.finish_done(rt, st));
+                        }
+                        StopDecision::Continue(msg)
+                            if st.stop_hook_retries < self.limits.max_stop_hook_retries =>
+                        {
+                            st.stop_hook_retries += 1;
+                            st.push(Message::user(msg));
+                        }
+                        // Cap reached — accept the finish (spec §3).
+                        StopDecision::Continue(_) => {
+                            return Ok(self.finish_done(rt, st));
+                        }
+                    }
+                }
+                StopReason::MaxTokens => {
+                    self.handle_truncation(st, &resp);
+                }
+                StopReason::Refusal | StopReason::ContentFilter => {
+                    st.status = TaskStatus::Failed;
+                    rt.emit(AgentEvent::Finished {
+                        status: TaskStatus::Failed,
+                    });
+                    return Ok(RunOutcome::Failed(format!(
+                        "model stopped: {:?}",
+                        resp.stop_reason
+                    )));
+                }
+                StopReason::Other(reason) => {
+                    return Err(HarnessError::UnexpectedStop(reason));
+                }
+            }
+
+            st.turn += 1;
+            rt.checkpoint(st).await?;
+            if rt.should_yield(st) {
+                return Ok(RunOutcome::Yielded);
+            }
+        }
+    }
+
+    fn finish_done<R: AgentRuntime>(&self, rt: &R, st: &mut LoopState) -> RunOutcome {
+        st.status = TaskStatus::Done;
+        let text = st
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.role == the_loop_types::Role::Assistant)
+            .and_then(|m| m.text())
+            .unwrap_or("")
+            .to_string();
+        rt.emit(AgentEvent::Finished {
+            status: TaskStatus::Done,
+        });
+        RunOutcome::Done(FinalAnswer {
+            text,
+            turns: st.turn + 1,
+            usage: st.usage,
+        })
+    }
+
+    /// MaxTokens handling (spec §4): text truncation → "continue exactly
+    /// where you stopped"; mid-tool-call truncation → error result for the
+    /// partial call, one retry with doubled `max_output_tokens`.
+    fn handle_truncation(&self, st: &mut LoopState, resp: &ModelResponse) {
+        let has_tools = resp
+            .message
+            .content
+            .iter()
+            .any(|b| matches!(b, ContentBlock::ToolUse { .. }));
+        st.push(resp.message.clone());
+        if has_tools {
+            let uses: Vec<ToolUse> = resp
+                .message
+                .content
+                .iter()
+                .filter_map(|b| match b {
+                    ContentBlock::ToolUse { .. } => Some(ToolUse::from(b)),
+                    _ => None,
+                })
+                .collect();
+            let results: Vec<ToolResult> = uses
+                .iter()
+                .map(|u| {
+                    ToolResult::error(&u.id, "tool call was truncated by max_tokens; retry it")
+                })
+                .collect();
+            st.push(Message::tool_results(
+                results.into_iter().map(|r| r.to_block()).collect(),
+            ));
+            if st.max_tokens_retry == 0 {
+                st.max_tokens_retry = 1;
+                st.push(Message::user(
+                    "Your output was truncated before your tool call completed. Retry the tool call.",
+                ));
+            } else {
+                st.max_tokens_retry = 0;
+                st.push(Message::user(
+                    "Output was truncated again. Proceed without this tool call.",
+                ));
+            }
+        } else {
+            st.push(Message::user("continue exactly where you stopped"));
+        }
+    }
+
+    /// One extra tool-less call asking for a status summary (spec §4).
+    async fn wrap_up<R: AgentRuntime>(
+        &self,
+        rt: &R,
+        st: &mut LoopState,
+        trigger: StopTrigger,
+    ) -> Result<RunOutcome, HarnessError> {
+        st.status = TaskStatus::Incomplete;
+        let prompt = format!(
+            "The run stopped: {}. Provide a concise status summary: \
+             what is done, what remains, and the next steps.",
+            trigger.describe()
+        );
+        let req = self.context.prepare_wrapup(st, &self.agent, prompt)?;
+        let summary = match rt.llm("llm.wrapup", req).await {
+            Ok(resp) => resp.message.text().unwrap_or("(no summary)").to_string(),
+            Err(e) => format!("(wrap-up call failed: {e})"),
+        };
+        rt.emit(AgentEvent::Finished {
+            status: TaskStatus::Incomplete,
+        });
+        Ok(RunOutcome::Incomplete(WrapUp { summary, trigger }))
+    }
+}
+
+/// Convenience for tests: minimal sandbox launch config (local_fs).
+pub fn local_fs_launch(workspace_mount: std::path::PathBuf) -> SandboxLaunchConfig {
+    SandboxLaunchConfig {
+        image: String::new(),
+        network: SandboxNetwork::Isolated,
+        workspace_mount,
+        memory_limit_mb: None,
+        cpu_quota: None,
+    }
+}

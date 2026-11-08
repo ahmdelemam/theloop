@@ -1,6 +1,38 @@
-//! the-loop-harness: the agent loop — QueryLoop, tools, permissions, context
-//! management, hooks. Depends on types/llm/sandbox; never on Restate, so it is
-//! unit-testable without a server. Phase 2.
+//! the-loop-harness: the agent loop — `QueryLoop`, tools, permissions,
+//! context management, hooks (phase-02 plan, agent-loop-spec).
+//!
+//! Never depends on Restate: the loop is driven against the [`AgentRuntime`]
+//! trait, with [`InMemoryRuntime`] for tests today and `RestateRuntime`
+//! (Phase 3) tomorrow — one loop, two runtimes (spec §7).
 
-/// Placeholder removed as phases land. See `plans/phase-02-harness-core.md`.
-pub fn placeholder() {}
+pub mod artifacts;
+pub mod config;
+pub mod context;
+pub mod error;
+pub mod events;
+pub mod hooks;
+pub mod limits;
+pub mod permissions;
+pub mod query_loop;
+pub mod runtime;
+pub mod state;
+pub mod tools;
+
+pub use artifacts::{ArtifactStore, FsArtifactStore};
+pub use config::{AgentProfile, AgentProfileYaml, HarnessConfig, SandboxLaunchConfig};
+pub use context::{ContextPipeline, TokenBudget};
+pub use error::HarnessError;
+pub use events::EventBuffer;
+pub use hooks::{Hook, HookRegistry, PreToolDecision, StopDecision};
+pub use limits::{Limits, StopTrigger};
+pub use permissions::{Decision, PermissionMode, PermissionPolicy, Rule};
+pub use query_loop::{FinalAnswer, QueryLoop, RunOutcome, WrapUp};
+pub use runtime::{
+    AgentRuntime, ApprovalDecision, ApprovalRequest, ApprovalResolver, InMemoryRuntime,
+    SubagentHandoff, SubagentReport,
+};
+pub use state::{DoomLoopDetector, DoomVerdict, FileReadLedger, LoopState, TodoItem, TodosCell};
+pub use tools::{
+    SkillEntry, SkillsIndex, Tool, ToolAnnotations, ToolContext, ToolError, ToolKind, ToolOutput,
+    ToolRegistry, ToolResult, ToolSpec, ToolUse,
+};
