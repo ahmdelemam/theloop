@@ -11,8 +11,9 @@ Execute independent plan steps **in parallel** (Cursor `/multitask`, Claude para
 ## Acceptance criteria
 
 - [ ] `PlanExecutor` groups steps into topological waves
-- [ ] Steps in same wave dispatched concurrently via Restate
-- [ ] Failed step retries independently; successful results preserved in journal
+- [ ] Steps in same wave dispatched concurrently via Restate, capped at `max_parallel_workers`
+- [ ] Failed step retries independently; successful results preserved in journal; one failure does not abort the wave
+- [ ] Parallel **writing** steps run in `Isolated` workspaces (git worktree per step) and are merged by the parent; conflicts surface as a revise/repair step
 - [ ] Context pipeline stages 4–6: LLM summarize, skill injection, system prompt assembly
 - [ ] Artifacts stored under `artifacts/{session_id}/` with refs in K/V state
 - [ ] Scratchpad handoff reset when context exceeds hard limit
@@ -53,11 +54,11 @@ Anthropic Mar 2026 guidance ([harness engineering](https://www.innobu.com/en/age
 | 1 | Budget check |
 | 2 | Microcompact old tool outputs |
 | 3 | Scratchpad flush to disk |
-| 4 | **LLM handoff summarize** (`ctx.run`) |
-| 5 | Skill JIT injection |
-| 6 | System prompt assembly (`AGENTS.md` + skill + scratchpad summary) |
+| 4 | **LLM compaction** at ≥85% (`ctx.run`, structured summary — [spec §6.2](agent-loop-spec.md)) |
+| 5 | **Handoff reset** after repeated compaction / hard limit |
+| 6 | Skill bodies loaded on demand via `load_skill` (index already in the static system prompt) |
 
-Stages 1–3 in Phase 2; 4–6 here.
+Stages 1–3 in Phase 2; 4–6 here. System prompt assembly happens **once per session** (Phase 2), not per turn — dynamic content goes in the tail reminder so the prompt cache survives.
 
 ---
 
@@ -75,33 +76,58 @@ impl PlanExecutor {
     pub async fn execute_wave(
         ctx: &ObjectContext<'_>,
         wave: &[PlanStep],
-        parent_state: &TaskState,
-    ) -> Result<HashMap<String, SubagentReport>, HandlerError> {
-        let mut handles = Vec::new();
-        for step in wave {
-            let handoff = build_handoff(step, parent_state)?;
-            let handle = ctx.service_client::<WorkerClient>().execute(handoff).call();
-            handles.push((step.id.clone(), handle));
-        }
-        let mut results = HashMap::new();
-        for (id, handle) in handles {
-            results.insert(id, handle.await?);
+        parent: &LoopState,
+        max_parallel: usize,
+    ) -> Result<BTreeMap<String, SubagentReport>, HandlerError> {
+        let parallel_writers = wave.iter().filter(|s| s.writes).count() > 1;
+        let mut results = BTreeMap::new();
+        for chunk in wave.chunks(max_parallel) {             // concurrency cap (gateway rate limits)
+            let mut handles = Vec::new();
+            for step in chunk {
+                let mode = match (step.writes, parallel_writers) {
+                    (false, _) => WorkspaceMode::SharedReadOnly,
+                    (true, false) => WorkspaceMode::Shared,
+                    (true, true) => WorkspaceMode::Isolated,  // worktree per step
+                };
+                let handoff = build_handoff(ctx, step, parent, mode)?;
+                handles.push((step.id.clone(), ctx.service_client::<WorkerClient>().execute(Json(handoff)).call()));
+            }
+            for (id, h) in handles {
+                let report = match h.await {
+                    Ok(Json(r)) => r,
+                    Err(e) => SubagentReport::failed(&id, e),  // keep going; Judge/repair handles it
+                };
+                results.insert(id, report);
+            }
         }
         Ok(results)
     }
 }
 ```
 
+**Why not `handle.await?`:** `?` on the first failed worker aborts the whole wave and discards finished siblings' results from the parent's view; a failed report lets the parent re-run only that step.
+
+**Why chunking, not a semaphore:** Restate handlers must be deterministic; fixed chunks over a deterministic step order replay identically. (A sliding window via `restate_sdk::select!` is a later optimization.)
+
+### Parallel writers & merge
+
+1. Parent commits the shared workspace (`git commit` in sandbox, `ctx.run`) → base SHA.
+2. Each writing step gets `git worktree add /ws/{step_id} -b tl/{step_id} {base}` in its own sandbox.
+3. After the wave, parent merges branches in plan order (`git merge --no-ff`), inside `ctx.run`.
+4. Conflict → a `merge-repair` step (implement agent on the conflicted tree) before the next wave.
+
+**Why:** two agents editing the same checkout concurrently clobber each other's files silently; Cursor's parallel agents and Claude Code's worktree pattern isolate writers the same way.
+
 ### Session integration
 
 ```rust
 let waves = PlanExecutor::topological_waves(&plan)?;
-let mut all_results = HashMap::new();
+let mut all_results = BTreeMap::new();
 
 for wave in waves {
-    let wave_results = PlanExecutor::execute_wave(&ctx, &wave, &state).await?;
+    let wave_results = PlanExecutor::execute_wave(&ctx, &wave, &st, limits.max_parallel_workers).await?;
+    for (id, r) in &wave_results { ctx.set(&format!("step:{id}"), &Json(r.clone())); }  // per-step keys
     all_results.extend(wave_results);
-    ctx.set("step_results", &all_results).await?;
 }
 ```
 
@@ -142,23 +168,21 @@ Git-as-checkpoint (Anthropic recommendation) — optional v2: auto-commit worksp
 When `estimate_tokens > hard_limit` (e.g. 200K):
 
 ```rust
-async fn context_reset(ctx: &ObjectContext<'_>, state: &mut TaskState) -> Result<(), HarnessError> {
-    let handoff = ctx.run(|| llm_create_handoff_summary(&state.messages)).await?;
+async fn context_reset<R: AgentRuntime>(rt: &mut R, st: &mut LoopState) -> Result<(), HarnessError> {
+    hooks.pre_compact(st).await?;                                   // Phase 11 flushes memory candidates
+    let handoff: Handoff = rt.llm_structured("compact.handoff", handoff_request(st)).await?;
+    rt.write_artifact("handoff.json", &handoff).await?;             // ctx.run inside the runtime
 
-    fs::write(
-        artifacts_path(&state.session_id, "handoff.json"),
-        serde_json::to_string(&handoff)?,
-    )?;
-
-    state.messages = vec![
-        system("Continuing task. See handoff artifact."),
-        user(handoff.summary),
-    ];
-    state.scratchpad = handoff.scratchpad_notes;
-
+    // System prompt and tools stay unchanged (frozen); only history is replaced.
+    st.replace_history(vec![
+        Message::user(format!("<handoff>\n{}\n</handoff>\nContinue the task.", handoff.render())),
+    ]);
+    st.todos = handoff.todos;
     Ok(())
 }
 ```
+
+`replace_history` bumps `history_head` and clears old `msg:*` keys in the Restate runtime, so state size drops with the window.
 
 **Why:** Clean window + durable artifact = recovery point across days-long tasks.
 
@@ -167,14 +191,10 @@ async fn context_reset(ctx: &ObjectContext<'_>, state: &mut TaskState) -> Result
 ## Synthesis step (between waves or at end)
 
 ```rust
-let synthesis = ctx.run(|| {
-    gateway.chat_completions(ChatRequest {
-        messages: vec![
-            system("Combine worker results into coherent progress update."),
-            user(format!("Goal: {}\nResults: {:?}", goal, all_results)),
-        ],
-        ..
-    })
+let synthesis = rt.llm("synthesize.wave.{n}", ModelRequest {
+    system: prompts.synthesizer.clone(),
+    messages: vec![Message::user(render_results(goal, &all_results))],  // BTreeMap → stable order
+    ..ModelRequest::default_for(&models.resolve("summarizer")?)
 }).await?;
 ```
 
@@ -186,10 +206,7 @@ Feeds Judge (Phase 5) and parent context.
 
 LangChain Deep Agents pattern — planner writes todos; executor checks them off:
 
-```rust
-// Persists to artifacts/{session}/todos.json
-// Injected into context each turn
-```
+Implemented in Phase 2 as a core tool. Todos live in `LoopStateHeader.todos` (and `artifacts/{session}/todos.json` for humans) and are rendered into the **tail reminder** each turn, not the system prompt.
 
 Helps long-horizon task tracking without bloating chat history.
 
@@ -201,7 +218,10 @@ Helps long-horizon task tracking without bloating chat history.
 |------|-------------|
 | `topological_waves_diamond` | A→B,C→D produces 3 waves |
 | `cycle_detection` | Circular depends_on → error |
-| `parallel_wave_mock` | 3 workers called; 1 fails → retry only failed |
+| `parallel_wave_mock` | 3 workers called; 1 fails → others' results kept, retry only failed |
+| `wave_respects_max_parallel` | 6 steps, cap 4 → 2 chunks |
+| `parallel_writers_isolated` | 2 writing steps → separate worktrees, merged in plan order |
+| `merge_conflict_triggers_repair` | Conflicting edits → repair step scheduled |
 | `handoff_reset_clears_messages` | Message vec shortened |
 | `artifact_write_read_roundtrip` | FS store |
 

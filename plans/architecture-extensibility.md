@@ -35,14 +35,20 @@ pub trait LlmProvider: Send + Sync + std::fmt::Debug {
     /// Stable id for logs and metrics, e.g. "datarobot", "openai_compatible"
     fn id(&self) -> &str;
 
-    async fn chat_completions(&self, req: ChatRequest) -> Result<ChatResponse, LlmError>;
+    /// One canonical model turn (provider-neutral messages, tools, stop reason, usage).
+    async fn complete(&self, req: ModelRequest, on_delta: Option<&DeltaSink>) -> Result<ModelResponse, LlmError>;
 
     /// Optional: not all providers expose a catalog (Ollama uses fixed model list)
     async fn list_models(&self) -> Result<Vec<ModelInfo>, LlmError> {
         Ok(vec![])
     }
+
+    /// Optional: used by Phase 11 memory recall
+    async fn embed(&self, model: &str, input: &[String]) -> Result<Vec<Vec<f32>>, LlmError>;
 }
 ```
+
+**Why canonical request/response types (not raw Chat Completions JSON):** reasoning items and thinking blocks must round-trip between tool turns, and Chat Completions cannot carry them. See [agent-loop-spec.md §2](agent-loop-spec.md).
 
 **Why `list_models` default empty:** Direct OpenAI has `/models`; DR has `/catalog`; Ollama uses config-only model names.
 
@@ -96,18 +102,16 @@ Per-agent override in `config/agents.yaml`:
 ```yaml
 agents:
   planner:
-    llm:
-      provider: datarobot
-      model: datarobot/anthropic/claude-sonnet-4-5-20250929
+    model: planner     # role or alias from config/models.yaml
   explore:
-    llm:
-      provider: openai_compatible
-      model: gpt-4o-mini
+    model: fast
 ```
+
+Model ids, providers, context windows, capabilities, and prices live **only** in `config/models.yaml` ([spec §12](agent-loop-spec.md)). **Why:** one place to upgrade a model; the context pipeline and cost accounting need the same metadata.
 
 ### Restate rule (unchanged)
 
-All `LlmProvider` calls inside handlers **must** be wrapped in `ctx.run(|| provider.chat_completions(...))` so replay skips completed LLM steps regardless of backend.
+All `LlmProvider` calls inside handlers **must** go through `RestateRuntime::llm`, which wraps `provider.complete(...)` in a named `ctx.run` with a bounded retry policy, so replay skips completed LLM steps regardless of backend ([spec §7](agent-loop-spec.md)).
 
 ---
 
@@ -159,7 +163,7 @@ pub struct SandboxCreateOptions {
 | Adapter | Default? | Why |
 |---------|----------|-----|
 | **`DockerSandboxBackend`** | **Yes (v1)** | Runs on dev machine and inside k3d nodes; industry-standard isolation; `bollard` crate for Docker API |
-| **`LocalFsSandboxBackend`** | Dev fallback | Fast unit tests; `THE_LOOP_SANDBOX=local` when Docker unavailable |
+| **`LocalFsSandboxBackend`** | Dev fallback | Fast unit tests; `THE_LOOP_SANDBOX_BACKEND=local_fs` when Docker unavailable |
 | **`KubernetesJobSandboxBackend`** | v2 | Sandbox pod in k3d/prod cluster; same GitOps manifests |
 
 Future: E2B, Modal, Firecracker — implement `SandboxBackend` only.
@@ -178,7 +182,7 @@ backend: docker   # docker | local_fs | kubernetes
 docker:
   image: ghcr.io/ahmdelemam/the-loop-sandbox:latest
   network: isolated          # no egress by default — why: agent shell safety
-  allowed_commands:          # prefix allowlist for exec
+  allowed_commands:          # prefix allowlist for exec — UX filter only; the container is the security boundary
     - cargo
     - git
     - rg
@@ -306,10 +310,17 @@ flowchart TB
 
 ## ADRs to add (`docs/DECISIONS.md`)
 
-- **ADR-004:** LLM via `LlmProvider` trait; DR gateway as default adapter, not sole implementation
-- **ADR-005:** Sandbox via `SandboxBackend` trait; Docker default; local FS for tests only
-- **ADR-006:** GitOps (Flux) + k3d — [phase-10-gitops-k3d.md](phase-10-gitops-k3d.md)
-- **ADR-007:** Memory via `MemoryStore` trait; Postgres+pgvector default; Mem0/Zep optional — [phase-11-agent-memory.md](phase-11-agent-memory.md)
+Canonical ADR list (all phase docs use these numbers):
+
+- **ADR-001:** Rust for harness runtime
+- **ADR-002:** Restate for durable execution (+ SDK/server version matrix)
+- **ADR-003:** LLM via `LlmProvider` trait; DR gateway as default adapter, not sole implementation
+- **ADR-004:** Sandbox via `SandboxBackend` trait; Docker default; local FS for tests only
+- **ADR-005:** GitOps (Flux) + k3d — [phase-10-gitops-k3d.md](phase-10-gitops-k3d.md)
+- **ADR-006:** Memory via `MemoryStore` trait; Postgres+pgvector default; Mem0/Zep optional — [phase-11-agent-memory.md](phase-11-agent-memory.md)
+- **ADR-007:** Single agent loop over `AgentRuntime`; canonical message model — [agent-loop-spec.md](agent-loop-spec.md)
+- **ADR-008:** MCP servers as subprocesses — trust and isolation model ([phase-07-mcp.md](phase-07-mcp.md))
+- **ADR-009:** Human oversight & audit trail (EU AI Act) — [phase-09-hitl.md](phase-09-hitl.md)
 
 ---
 

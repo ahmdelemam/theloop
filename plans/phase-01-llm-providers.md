@@ -12,12 +12,14 @@ Build a **provider-agnostic LLM layer** behind the `LlmProvider` trait. **DataRo
 
 ## Acceptance criteria
 
-- [ ] `LlmProvider` trait defined with `chat_completions` + optional `list_models`
+- [ ] `LlmProvider` trait over **canonical types** (`ModelRequest` / `ModelResponse` with content blocks, `StopReason`, `Usage`) — see [agent-loop-spec.md §2](agent-loop-spec.md)
 - [ ] `DatarobotGatewayProvider` — default; uses DR catalog + chat/completions
 - [ ] `OpenAiCompatibleProvider` — any OpenAI-shaped API (OpenAI, Azure, LiteLLM, Ollama)
 - [ ] `build_provider(&LlmConfig)` factory from `config/llm.yaml`
-- [ ] Per-agent model override in `agents.yaml` resolves provider + model
-- [ ] Retries on 429/5xx at adapter level (still wrap in `ctx.run` in Restate)
+- [ ] `config/models.yaml` registry (aliases, roles, context window, capabilities, prices) — agents reference aliases ([spec §12](agent-loop-spec.md))
+- [ ] Usage incl. cached + reasoning tokens parsed; `finish_reason` mapped to `StopReason`
+- [ ] Bounded adapter retries on 429/5xx/overload honoring `Retry-After`; per-request timeout (still wrapped in `ctx.run` in Restate)
+- [ ] Optional `on_delta` streaming callback in the API (implementation can be v2)
 - [ ] Tests: `MockLlmProvider`, wiremock for each adapter — no live API in CI
 
 ---
@@ -64,6 +66,16 @@ Same JSON request/response as OpenAI chat completions. Works with:
 
 **Why one adapter for all:** Avoid N HTTP clients; 95% of providers copy OpenAI shape.
 
+### Known limits of Chat Completions (why canonical types matter)
+
+| Feature | Chat Completions | Needed for |
+|---------|------------------|------------|
+| Reasoning carry-over between tool turns | Not supported (reasoning discarded) | Quality on reasoning models (GPT-5 class, Claude thinking) |
+| Encrypted reasoning items | Responses API only (`include: ["reasoning.encrypted_content"]`, `store: false`) | Stateless + durable history in Restate |
+| Thinking blocks with signatures | Anthropic Messages only | Claude extended thinking across tool calls |
+
+v1 ships Chat Completions adapters (DR Gateway speaks this shape). Because the harness stores canonical `ContentBlock::Reasoning`, a **`OpenAiResponsesProvider`** (v1.1) and **`AnthropicMessagesProvider`** (v2) are additive adapters, not a history-format migration.
+
 ---
 
 ## Crate design
@@ -76,10 +88,14 @@ crates/the-loop-llm/
 └── src/
     ├── lib.rs
     ├── provider.rs          # LlmProvider trait
-    ├── types.rs             # ChatRequest, ChatResponse, Message, ToolCall
-    ├── error.rs             # LlmError
+    ├── request.rs           # ModelRequest (messages from the-loop-types, tools, tool_choice, response_format)
+    ├── error.rs             # LlmError (classified: Transient | RateLimited{retry_after} | Auth | BadRequest | ContextOverflow)
     ├── factory.rs           # build_provider
     ├── config.rs            # LlmConfig serde
+    ├── models.rs            # ModelRegistry from config/models.yaml (caps, prices, roles, fallbacks)
+    ├── retry.rs             # bounded backoff honoring Retry-After
+    ├── wire/
+    │   └── chat_completions.rs  # canonical <-> OpenAI chat JSON (shared by DR + OpenAI-compatible)
     └── adapters/
         ├── mod.rs
         ├── datarobot.rs     # DatarobotGatewayProvider
@@ -105,13 +121,31 @@ crates/the-loop-llm/
 ```rust
 #[async_trait]
 pub trait LlmProvider: Send + Sync + Debug {
-    fn id(&self) -> &'static str;
-    async fn chat_completions(&self, req: ChatRequest) -> Result<ChatResponse, LlmError>;
-    async fn list_models(&self) -> Result<Vec<ModelInfo>, LlmError> {
-        Ok(vec![])
+    fn id(&self) -> &str;
+    async fn complete(&self, req: ModelRequest, on_delta: Option<&DeltaSink>) -> Result<ModelResponse, LlmError>;
+    async fn list_models(&self) -> Result<Vec<ModelInfo>, LlmError> { Ok(vec![]) }
+    async fn embed(&self, _model: &str, _input: &[String]) -> Result<Vec<Vec<f32>>, LlmError> {
+        Err(LlmError::Unsupported("embeddings"))
     }
 }
+
+pub struct ModelRequest {
+    pub model: String,                       // resolved provider model id (from alias)
+    pub system: String,
+    pub messages: Vec<Message>,              // canonical, the-loop-types
+    pub tools: Vec<ToolSpecWire>,            // already sorted by the harness
+    pub tool_choice: ToolChoice,             // Auto | None | Required | Named(String)
+    pub parallel_tool_calls: Option<bool>,   // only if caps.supports.parallel_tool_calls
+    pub max_output_tokens: u32,
+    pub response_format: Option<ResponseFormat>,
+    pub reasoning_effort: Option<ReasoningEffort>,
+    pub cache_key: Option<String>,           // session_id -> prompt_cache_key where supported
+}
 ```
+
+**Why `complete` (not `chat_completions`):** the trait describes a canonical turn; "chat completions" is one wire format. `embed` lives here so Phase 11 can reuse provider auth/routing (DR Gateway exposes embeddings too).
+
+**Error classification drives retries:** `RateLimited`/`Transient` → adapter retries (max 2) then Restate retries; `Auth`/`BadRequest` → terminal; `ContextOverflow` → the loop forces compaction and retries once.
 
 ### `DatarobotGatewayProvider`
 
@@ -134,8 +168,8 @@ impl LlmProvider for DatarobotGatewayProvider {
         // GET {api_base}/catalog/ — filter isActive
     }
 
-    async fn chat_completions(&self, req: ChatRequest) -> Result<ChatResponse, LlmError> {
-        // POST {api_base}/chat/completions
+    async fn complete(&self, req: ModelRequest, on_delta: Option<&DeltaSink>) -> Result<ModelResponse, LlmError> {
+        // POST {api_base}/chat/completions via wire::chat_completions (shared with OpenAI-compatible)
     }
 }
 ```
@@ -193,29 +227,36 @@ let response = ctx
     .run(move || {
         let p = provider.clone();
         let req = request.clone();
-        async move { p.chat_completions(req).await }
+        async move { p.complete(req, None).await.map(Json).map_err(to_handler_error) }
     })
+    .name(format!("llm.turn.{turn}"))
+    .retry_policy(RunRetryPolicy::default().initial_delay(Duration::from_secs(1)).max_attempts(5))
     .await?;
 ```
 
-**Why:** Journal stores result; replay skips call — **any** provider benefits.
+**Why:** Journal stores result; replay skips call — **any** provider benefits. Named steps make the Restate UI readable; the bounded retry policy turns persistent failure into a terminal error the loop can handle (wrap-up / Failed) instead of retrying forever. Inside Phase 3 this lives in `RestateRuntime::llm`, not in handler code.
 
 ---
 
 ## Structured output helper
 
 ```rust
-pub async fn chat_structured<T: DeserializeOwned>(
+pub async fn complete_structured<T: DeserializeOwned + JsonSchema>(
     provider: &dyn LlmProvider,
-    mut req: ChatRequest,
+    caps: &ModelCaps,
+    mut req: ModelRequest,
 ) -> Result<T, LlmError> {
-    req.response_format = Some(ResponseFormat::json_object());
-    let resp = provider.chat_completions(req).await?;
-    parse_json_content(&resp)
+    req.response_format = Some(if caps.supports.json_schema {
+        ResponseFormat::json_schema::<T>(/* strict */ true)
+    } else {
+        ResponseFormat::json_object()   // + schema pasted into the prompt
+    });
+    let resp = provider.complete(req, None).await?;
+    parse_and_validate::<T>(&resp)      // one repair attempt with the validation error, then Err
 }
 ```
 
-Works identically for DR and OpenAI backends that support `response_format`.
+**Why strict JSON schema when available:** structured outputs with `strict: true` remove most malformed-plan failures; the `json_object` fallback keeps older/local models usable.
 
 ---
 
@@ -228,6 +269,11 @@ Works identically for DR and OpenAI backends that support `response_format`.
 | `openai_compat_ollama_shape` | wiremock with Ollama-like paths |
 | `factory_selects_provider` | config parsing |
 | `mock_provider_scripted_responses` | unit |
+| `finish_reason_maps_to_stop_reason` | `length` → `MaxTokens`, `tool_calls` → `ToolUse` |
+| `usage_parses_cached_tokens` | `prompt_tokens_details.cached_tokens` → `Usage.cached_input_tokens` |
+| `retry_after_honored` | 429 with header → waits, then succeeds |
+| `tool_args_string_roundtrip` | Chat Completions JSON-string args ↔ canonical `Value` |
+| `model_registry_validates_aliases` | Unknown alias in agents.yaml fails at startup |
 
 ---
 
@@ -247,7 +293,8 @@ the-loop models --provider openai_compatible
 | Risk | Mitigation |
 |------|------------|
 | Provider API drift | Adapter-specific integration tests |
-| Ollama no tools | Document limitation; use DR/OpenAI for tool calls |
+| Ollama / small models weak at tools | `supports.tools` in models.yaml; startup error if an agent needing tools uses such a model |
+| Reasoning lost on Chat Completions | Canonical `Reasoning` blocks; Responses adapter in v1.1 |
 | Secret in config file | Only `*_env` keys in YAML |
 
 ## Next phase

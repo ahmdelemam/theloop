@@ -10,12 +10,14 @@ Make the-loop **deployable, observable, and safe** for production use: tracing, 
 
 ## Acceptance criteria
 
-- [ ] OpenTelemetry traces exported (OTLP or stdout in dev)
+- [ ] OpenTelemetry traces exported (OTLP or stdout in dev) using **GenAI semantic conventions** (`gen_ai.*`)
+- [ ] Metrics: tokens (input/cached/output), cost USD, tool calls/errors, cache hit ratio, compactions, approvals pending
 - [ ] Multi-stage `Dockerfile` produces minimal runtime image (+ `deploy/sandbox-image/Dockerfile`)
-- [ ] GitHub Actions: `fmt`, `clippy`, `test` on PR
-- [ ] `figment`-based layered config (includes `llm.yaml`, `sandbox.yaml`)
-- [ ] Global guardrails: max turns, max parallel workers, max session duration
-- [ ] Graceful shutdown on SIGTERM (drain MCP, destroy sandboxes, stop HTTP server)
+- [ ] GitHub Actions: `fmt`, `clippy`, `test`, `cargo deny` on PR; replay eval suite (Phase 12)
+- [ ] `figment`-based layered config over the YAML files in `config/` + `THE_LOOP__*` env overrides
+- [ ] Global limits per [spec §11](agent-loop-spec.md): turns, tokens, cost, duration, parallel workers, spawn depth
+- [ ] Sandbox reaper: destroys containers/volumes of finished or idle sessions (label-based)
+- [ ] Graceful shutdown on SIGTERM (stop accepting, drain MCP, stop HTTP server) — **do not** destroy session sandboxes; Restate resumes those sessions on the next worker, cleanup is the reaper's job
 - [ ] Health endpoint for k8s/load balancers
 - [ ] Images published to GHCR for Flux — see [phase-10-gitops-k3d.md](phase-10-gitops-k3d.md)
 
@@ -56,18 +58,20 @@ opentelemetry-otlp = { version = "0.30", features = ["grpc-tonic"] }
 ### Span hierarchy
 
 ```
-session.run { session_id, goal }
-├── planner.plan
-├── wave.execute { wave_index }
-│   ├── worker.execute { step_id, agent_type }
-│   └── worker.execute { ... }
-├── llm.synthesize
-├── judge.evaluate
-└── turn { n }
-    ├── context.prepare
-    ├── llm.chat { model, input_tokens, output_tokens }
-    └── tool { name }
+invoke_agent main { gen_ai.agent.name, gen_ai.conversation.id=session_id }
+├── turn { n }
+│   ├── context.prepare { tokens_before, tokens_after, cleared, compacted }
+│   ├── chat {model} { gen_ai.operation.name=chat, gen_ai.provider.name, gen_ai.request.model,
+│   │                  gen_ai.response.model, gen_ai.usage.input_tokens, gen_ai.usage.output_tokens,
+│   │                  gen_ai.response.finish_reasons, the_loop.cached_input_tokens, the_loop.cost_usd }
+│   └── execute_tool {name} { gen_ai.tool.name, gen_ai.tool.call.id, the_loop.is_error, the_loop.permission }
+├── invoke_agent explore { subagent_id }      # child spans via Worker
+├── planner.plan / wave.execute / judge.evaluate   # orchestrated mode only
 ```
+
+**Why GenAI semantic conventions:** Langfuse, Arize Phoenix, Datadog, and Grafana understand `gen_ai.*` attributes natively — dashboards and cost views work without custom mapping. Prompt/response content is **off by default** (opt-in `capture_content: true`) because it may contain secrets or PII.
+
+Spans are emitted from the runtime (`emit` + step wrappers), so replayed steps are not double-counted: emit LLM spans only when the step actually executed (not when served from the journal).
 
 ### Initialization (`the-loop-cli`)
 
@@ -91,47 +95,47 @@ fn init_tracing(config: &TelemetryConfig) -> Result<()> {
 ```rust
 #[derive(Debug, Deserialize)]
 pub struct AppConfig {
-    pub datarobot: DataRobotConfig,
+    pub llm: LlmConfig,            // config/llm.yaml      — provider endpoints (secrets by *_env reference)
+    pub models: ModelRegistry,     // config/models.yaml   — aliases, roles, caps, prices
+    pub agents: AgentConfig,       // config/agents.yaml
+    pub sandbox: SandboxConfig,    // config/sandbox.yaml
+    pub memory: MemoryConfig,      // config/memory.yaml
+    pub mcp: McpConfig,            // config/mcp.yaml
+    pub harness: HarnessConfig,    // config/harness.yaml  — limits (spec §11), artifacts_dir
     pub restate: RestateConfig,
-    pub harness: HarnessConfig,
     pub telemetry: TelemetryConfig,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct HarnessConfig {
-    pub max_turns: u32,              // default 50
-    pub max_parallel_workers: usize, // default 4
-    pub max_session_duration_secs: u64, // default 86400 (24h)
-    pub artifacts_dir: PathBuf,
-    pub default_planner_model: String,
-    pub default_worker_model: String,
 }
 ```
 
-Load order: `config/default.toml` → `config/local.toml` (optional) → env vars (`THE_LOOP__HARNESS__MAX_TURNS`).
+Load order: `config/*.yaml` (dir from `THE_LOOP_CONFIG_DIR`, default `./config`) → `config/local/*.yaml` (optional, gitignored) → env vars `THE_LOOP__<SECTION>__<KEY>` (e.g. `THE_LOOP__HARNESS__LIMITS__MAX_TURNS=80`).
 
-**Why figment:** 12-factor; no secrets in toml files.
+Convenience env aliases kept from `.env.example`: `THE_LOOP_LLM_PROVIDER` → `llm.provider`, `THE_LOOP_SANDBOX_BACKEND` → `sandbox.backend`, `THE_LOOP_MEMORY_STORE` → `memory.store`.
+
+**Why one format (YAML) and no `datarobot` field in `AppConfig`:** earlier drafts mixed TOML defaults with YAML provider files and hard-coded DR config, contradicting the pluggable `LlmProvider`. Startup validates cross-references (agent → model alias → provider; agent tool allowlists → registered tools) and fails fast.
+
+**Why figment:** 12-factor layering; secrets only via env (`*_env` indirection), never in files.
 
 ---
 
 ## Guardrails
 
+Budget limits (turns, tokens, cost, duration) are enforced **inside the loop** by `Limits` ([spec §4, §11](agent-loop-spec.md)) with graceful wrap-up → `TaskStatus::Incomplete`. This phase adds the **platform** guardrails:
+
 ```rust
-pub struct Guardrails {
-    pub max_turns: u32,
-    pub max_parallel_workers: usize,
+pub struct PlatformGuardrails {
+    pub max_parallel_workers: usize,     // per session
     pub max_spawn_depth: u32,
     pub max_judge_iterations: u32,
-    pub session_timeout: Duration,
-}
-
-impl Guardrails {
-    pub fn check_turn(&self, turn: u32) -> Result<(), GuardrailExceeded>;
-    pub fn check_session_age(&self, started: DateTime<Utc>) -> Result<(), GuardrailExceeded>;
+    pub max_concurrent_sessions: usize,  // per worker deployment — reject submit with clear error
+    pub max_sandboxes: usize,            // host protection
 }
 ```
 
-On exceed: set `TaskStatus::Failed` with clear message; `TerminalError` to stop Restate retries.
+**Input/output guardrails (OpenAI Agents SDK pattern), optional hooks:**
+- `user_prompt_submit` hook: reject/flag prompts matching policy (cheap classifier model via `fast` alias).
+- `stop` hook: scan final answer for secrets (regex for key formats) before it is stored/returned.
+
+On platform-limit violation: `TerminalError` with a clear message (no Restate retries).
 
 ### `TerminalError` mapping
 
@@ -150,9 +154,18 @@ Reference: [Restate error handling](https://docs.restate.dev/ai/patterns/error-h
 ## Dockerfile (multi-stage)
 
 ```dockerfile
-# Stage 1: build
-FROM rust:1.85-bookworm AS builder
+# Stage 1: build (cargo-chef caches dependency layers — rebuilds drop from minutes to seconds)
+FROM rust:1-bookworm AS chef
+RUN cargo install cargo-chef --locked
 WORKDIR /app
+
+FROM chef AS planner
+COPY . .
+RUN cargo chef prepare --recipe-path recipe.json
+
+FROM chef AS builder
+COPY --from=planner /app/recipe.json recipe.json
+RUN cargo chef cook --release --recipe-path recipe.json
 COPY . .
 RUN cargo build --release -p the-loop-cli
 
@@ -223,7 +236,7 @@ tokio::select! {
 }
 ```
 
-**Why:** MCP child processes must be reaped; in-flight Restate handlers complete via journal on restart.
+**Why:** MCP child processes must be reaped; in-flight Restate handlers complete via journal on restart (on the same or another worker), so their sandboxes must survive the shutdown.
 
 ---
 
@@ -243,7 +256,14 @@ For k8s `livenessProbe` / `readinessProbe`.
 ```rust
 // Cron or startup sweep: delete artifacts/ older than 7 days
 pub fn cleanup_artifacts(dir: &Path, max_age: Duration) -> Result<usize>;
+
+// Sandbox reaper (every 5 min): list containers/volumes labelled the-loop.session=<id>,
+// ask Session/<id>/status; destroy if Done|Failed|Cancelled|Incomplete and idle > sandbox_idle_ttl,
+// or if the session is unknown (orphan from a crashed create).
+pub async fn reap_sandboxes(backend: &dyn SandboxBackend, ingress: &Url, idle_ttl: Duration) -> Result<usize>;
 ```
+
+**Why a reaper:** cancellation, crashes between create and checkpoint, and abandoned follow-up sessions all leak containers; deterministic names + labels make orphan detection exact.
 
 ---
 
@@ -252,8 +272,11 @@ pub fn cleanup_artifacts(dir: &Path, max_age: Duration) -> Result<usize>;
 | Test | Description |
 |------|-------------|
 | `config_loads_from_env` | figment override |
-| `guardrail_max_turns` | Loop stops at limit |
+| `config_cross_refs_validated` | Unknown model alias / tool name fails startup |
+| `guardrail_max_concurrent_sessions` | Excess submit rejected |
 | `terminal_error_no_retry` | Mock Restate behavior |
+| `spans_genai_attributes` | `chat` span carries `gen_ai.usage.*` and model attributes |
+| `reaper_removes_orphans` | Labelled container without session is destroyed |
 
 ---
 

@@ -11,9 +11,12 @@ Integrate **Model Context Protocol (MCP)** — industry standard for agent-to-to
 ## Acceptance criteria
 
 - [ ] MCP servers configured in `config/mcp.yaml`
-- [ ] At startup, harness connects to each server and registers tools as `mcp_{server}_{tool}`
-- [ ] Subagent YAML can allowlist specific MCP tools
-- [ ] MCP tool calls wrapped in `ctx.run()` when inside Restate handlers
+- [ ] At startup, harness connects to each server and registers tools as `mcp__{server}__{tool}` (≤ 64 chars)
+- [ ] MCP tool **annotations** (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) mapped to `ToolAnnotations` — default to the *unsafe* value when absent
+- [ ] `structuredContent` / `outputSchema` results rendered as JSON text; large results spilled like built-ins
+- [ ] Subagent YAML can allowlist specific MCP tools (glob patterns, e.g. `mcp__git__*`)
+- [ ] MCP tool calls go through the runtime (`ctx.run`) with per-call timeout
+- [ ] Deferred tool loading (`search_tools`) when MCP tool count exceeds threshold
 - [ ] Graceful shutdown disconnects MCP clients
 
 ---
@@ -133,22 +136,51 @@ impl Tool for McpTool {
 
 ### Tool naming
 
-Prefix: `mcp_{server}_{tool}` e.g. `mcp_git_git_status`
+Prefix: `mcp__{server}__{tool}` e.g. `mcp__git__git_status`
 
-**Why prefix:** Avoid collisions with built-in tools; clear origin in logs.
+**Why prefix:** Avoid collisions with built-in tools; clear origin in logs. **Why double underscore:** server and tool names often contain `_`; `__` keeps the name parseable back to `(server, tool)` and matches Claude Code's convention. Names longer than 64 chars (provider limit) are truncated with a short hash suffix and mapped back via a lookup table.
+
+---
+
+## Annotations, results, and trust
+
+| MCP field | Harness mapping | Default if missing |
+|-----------|-----------------|--------------------|
+| `readOnlyHint` | `annotations.read_only` (parallel batch eligible) | `false` |
+| `destructiveHint` | `annotations.destructive` (approval in Default mode) | `true` |
+| `idempotentHint` | `annotations.idempotent` (replay rules) | `false` |
+| `openWorldHint` | `annotations.open_world` (lethal-trifecta rule) | `true` |
+| `outputSchema` + `structuredContent` | JSON text in `ToolResult` | text content |
+| `isError: true` | `ToolResult.is_error = true` | — |
+
+**Why unsafe defaults:** annotations are hints from a third party; absence must not grant parallelism or skip approval. Operators can override per tool in `mcp.yaml` (`annotations_override`).
+
+MCP output is **untrusted** (spec §13): it only ever appears inside `ToolResult`, is size-capped/spilled, and an `open_world` MCP tool following untrusted input requires approval when private data is in scope.
+
+**Elicitation** (server asks the user for input mid-call) maps onto the Phase 9 approval/awakeable flow; until Phase 9, decline elicitation requests.
+
+---
+
+## Deferred tool loading (`search_tools`)
+
+Large MCP servers expose dozens of tools; sending every schema every turn costs thousands of prefix tokens and degrades tool selection.
+
+- If total MCP tools for an agent > `mcp.defer_threshold` (default 20), register only a built-in `search_tools(query)` tool plus each server's one-line description in the system prompt.
+- `search_tools` returns matching tool names + schemas; selected tools are added to the **tail** of the tool list for the rest of the session (one deliberate cache break), never removed mid-session.
+
+**Why:** matches the 2026 pattern (Anthropic tool search, Cursor dynamic MCP tools) — progressive disclosure for tools, like skills.
+
+---
+
+## Change notifications
+
+Handle `notifications/tools/list_changed`: refresh the server's tool list for **new** sessions; running sessions keep their frozen tool set (prompt cache + replay determinism).
 
 ---
 
 ## Restate durability wrapper
 
-```rust
-// In Restate handler, not inside McpTool directly:
-let result = ctx
-    .run(|| mcp_manager.call_tool("git", "git_status", args))
-    .await?;
-```
-
-`McpTool::execute` used only in Phase 2 in-memory tests; production path goes through durable wrapper.
+`McpTool` is a normal `ToolKind::Local` tool, so `RestateRuntime::run_local_tool` wraps it in a named `ctx.run` like any built-in — no MCP-specific durability code. Remote side effects (e.g. `post_message`) are at-least-once: prefer servers/tools that accept an idempotency key, and pass `{session_id}:{tool_use_id}` when the tool schema allows it.
 
 ---
 
@@ -158,8 +190,8 @@ let result = ctx
 agents:
   explore:
     tools:
-      allow: [read_file, grep, mcp_git_git_status]
-      # NO mcp_slack_post_message
+      allow: [read_file, grep, mcp__git__git_status]
+      # NO mcp__slack__post_message
 ```
 
 Parent agent may have broader MCP allowlist than explore subagent.
@@ -183,9 +215,11 @@ Failed MCP server at startup: **warn and continue** if `optional: true`; **fail*
 
 ## Security
 
-- MCP servers run as subprocess — same UID as worker; document risk in `docs/DECISIONS.md`
-- Never pass `DATAROBOT_API_KEY` to MCP env
-- OAuth MCP (`rmcp` feature `auth`) for remote servers — Phase 7.1
+- MCP stdio servers run as subprocess — same UID as worker; document risk in `docs/DECISIONS.md` (ADR-008). Prefer running stdio servers that touch the workspace **inside the session sandbox** (`docker exec` transport) so they see only the sandboxed files.
+- Env passed to MCP servers is an explicit allowlist per server — never inherit the worker env (`DATAROBOT_API_KEY`, DB URLs)
+- Pin server versions (`uvx mcp-server-git==x.y`, `npx -y pkg@x.y`) — unpinned `npx -y` executes whatever is latest
+- OAuth 2.1 for remote servers (`rmcp` feature `auth`, MCP authorization spec) — Phase 7.1
+- Log every MCP call (server, tool, duration, is_error) as an OTel span
 
 ---
 
@@ -195,8 +229,11 @@ Failed MCP server at startup: **warn and continue** if `optional: true`; **fail*
 |------|-------------|
 | `mcp_git_list_tools` | Integration with real uvx (ignored in CI) |
 | `mcp_mock_stdio` | Fake MCP server script returns fixed tools |
-| `tool_name_prefix` | Registration naming |
+| `tool_name_prefix` | Registration naming, 64-char truncation round-trip |
 | `allowlist_filters_tools` | Only allowed MCP tools registered |
+| `annotations_default_unsafe` | Missing hints → destructive + open_world |
+| `deferred_loading_threshold` | > 20 tools → only `search_tools` exposed |
+| `mcp_call_timeout` | Hanging server → error result, loop continues |
 
 ---
 

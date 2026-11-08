@@ -16,6 +16,7 @@ All implementation plans live in [`plans/`](plans/):
 | Doc | Summary |
 |-----|---------|
 | [00-master-plan.md](plans/00-master-plan.md) | Architecture overview |
+| [agent-loop-spec.md](plans/agent-loop-spec.md) | **Normative agent loop contract** |
 | [architecture-extensibility.md](plans/architecture-extensibility.md) | **LLM + sandbox pluggability** |
 | [phase-00-scaffold.md](plans/phase-00-scaffold.md) | Workspace, compose, deploy skeleton |
 | [phase-01-llm-providers.md](plans/phase-01-llm-providers.md) | `LlmProvider` trait + adapters |
@@ -23,6 +24,7 @@ All implementation plans live in [`plans/`](plans/):
 | [phase-03 … phase-09](plans/README.md) | Restate, subagents, MCP, production, HITL |
 | [phase-10-gitops-k3d.md](plans/phase-10-gitops-k3d.md) | Flux + k3d GitOps deployment |
 | [phase-11-agent-memory.md](plans/phase-11-agent-memory.md) | **Tiered memory + `MemoryStore`** |
+| [phase-12-evals.md](plans/phase-12-evals.md) | Record/replay + eval suites |
 
 ## Dev workflows
 

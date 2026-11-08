@@ -6,6 +6,7 @@
 > **Interface:** CLI first (`serve | run | status | cancel | approve | models`)
 
 Detailed per-phase plans: see [README.md](README.md).  
+**Agent loop contract (normative):** [agent-loop-spec.md](agent-loop-spec.md).  
 Extensibility design: [architecture-extensibility.md](architecture-extensibility.md).
 
 ---
@@ -20,16 +21,18 @@ This matches how **Claude Code**, **Cursor**, and **OpenAI Agents SDK** are arch
 
 | Component | Claude / Cursor | the-loop |
 |-----------|-----------------|----------|
-| System prompt + skills | `AGENTS.md`, skills JIT | `AGENTS.md`, `config/skills/` |
-| Tool registry | `assembleToolPool()`, MCP | `ToolRegistry` + `rmcp` |
-| Sandbox | worktree, container sandbox | **`SandboxBackend`** — Docker default |
-| Permissions | deny-first, subagent allowlists | `PermissionPolicy` + YAML |
+| Agent loop | `while tool_use` master loop, errors as observations | `QueryLoop::drive` over `AgentRuntime` — [spec](agent-loop-spec.md) |
+| System prompt + skills | `AGENTS.md`, Agent Skills (progressive disclosure) | `AGENTS.md`, `config/skills/*/SKILL.md`, `load_skill` |
+| Tool registry | built-ins + MCP, tool annotations, tool search | `ToolRegistry` + `rmcp`, annotations, deferred loading |
+| Sandbox | worktree, container sandbox | **`SandboxBackend`** — Docker default; worktrees for parallel writers |
+| Permissions | modes + rules (allow/ask/deny) | `PermissionPolicy` (Allow/Deny/Ask, arg patterns) |
 | Memory & state | scratchpad, git checkpoints | Restate K/V (working) + **`MemoryStore`** (episodic/semantic) |
-| Context management | compact → handoff reset | `ContextPipeline` |
-| Subagents | Agent tool, summary return | `spawn_subagent` + Worker RPC |
-| Hooks | 27 lifecycle events | `HookRegistry` trait |
-| Observability | traces, journal | `tracing` + OTel + Restate UI |
-| Eval loop | separate judge | `Judge` service |
+| Context management | prompt caching, tool-result clearing, compaction | Cache-stable prefix + `ContextPipeline` |
+| Subagents | Agent tool, summary return | `spawn_subagent` + Worker RPC, budget + depth |
+| Hooks | PreToolUse / PostToolUse / Stop / PreCompact … | `HookRegistry` (6 events, modify/block/continue) |
+| Human-in-the-loop | approval prompts | Awakeables via `Ask` decisions |
+| Observability | traces, journal | `tracing` + OTel GenAI semconv + Restate UI |
+| Eval loop | separate judge + offline evals | `Judge` service + [Phase 12](phase-12-evals.md) eval suite |
 
 **Orchestration pattern:** Supervisor + agents-as-tools (OpenAI) / Agent tool with context firewall (Claude). Parent keeps control; children return 1–2K token summaries.
 
@@ -100,10 +103,15 @@ the-loop/
 ├── Cargo.toml
 ├── deploy/                 # GitOps: Kustomize + Flux (see phase-10)
 ├── config/
-│   ├── llm.yaml
+│   ├── llm.yaml            # provider endpoints
+│   ├── models.yaml         # aliases, roles, caps, prices (single source)
+│   ├── harness.yaml        # loop limits
+│   ├── agents.yaml
 │   ├── sandbox.yaml
 │   ├── memory.yaml
-│   └── agents.yaml
+│   ├── mcp.yaml
+│   ├── prompts/
+│   └── skills/
 ├── crates/
 │   ├── the-loop-cli/
 │   ├── the-loop-harness/
@@ -119,6 +127,7 @@ the-loop/
 
 | Phase | Doc | Deliverable |
 |-------|-----|-------------|
+| — | [agent-loop-spec.md](agent-loop-spec.md) | **Normative loop contract** (messages, stop conditions, tools, caching, durability) |
 | — | [architecture-extensibility.md](architecture-extensibility.md) | LLM + sandbox + memory traits |
 | 0 | [phase-00-scaffold.md](phase-00-scaffold.md) | Workspace, compose, deploy/ skeleton |
 | 1 | [phase-01-llm-providers.md](phase-01-llm-providers.md) | `LlmProvider` + DR + OpenAI adapters |
@@ -132,6 +141,7 @@ the-loop/
 | 9 | [phase-09-hitl.md](phase-09-hitl.md) | Awakeables, approve/cancel |
 | 10 | [phase-10-gitops-k3d.md](phase-10-gitops-k3d.md) | Flux + k3d local cluster |
 | 11 | [phase-11-agent-memory.md](phase-11-agent-memory.md) | Tiered memory + `MemoryStore` |
+| 12 | [phase-12-evals.md](phase-12-evals.md) | Record/replay, eval suites, regression gates |
 
 ## Dev vs integration paths
 
@@ -143,7 +153,9 @@ the-loop/
 
 ## Deferred to v2
 
-- HTTP API / web UI
+- HTTP API / web UI (event stream could follow the AG-UI protocol)
+- Token-level streaming (adapter `on_delta` hook exists in v1; needs a side channel outside the journal)
+- `OpenAiResponsesProvider` (v1.1) and `AnthropicMessagesProvider` — canonical messages already carry reasoning blocks
 - A2A protocol
 - `KubernetesJobSandboxBackend` (trait ready in v1)
 - Zep temporal graph (full validity windows — v1 uses Postgres `valid_until`)
@@ -153,8 +165,12 @@ the-loop/
 
 | Risk | Mitigation |
 |------|------------|
-| Restate Rust SDK churn | Pin version; compatibility table in README |
+| Restate Rust SDK churn | Pin version; compatibility table in README; Phase 3 day-1 spike on `AgentRuntime` borrowing |
 | LLM cost on replay | Always `ctx.run()` for provider calls |
+| Journal / state growth on long runs | Per-turn state keys, output spill, segmented invocations ([spec §8–9](agent-loop-spec.md)) |
+| Prompt cache misses (cost) | Byte-stable prefix; dynamic data only in tail reminder |
+| Prompt injection via tools/MCP/memory | Untrusted-content rules, lethal-trifecta approvals, sandbox egress off ([spec §13](agent-loop-spec.md)) |
 | Docker.sock in k3d worker | Local overlay only; prod uses K8s sandbox backend |
-| Context rot | Compaction + scratchpad handoff |
+| Context rot | Tool-result clearing → compaction → handoff reset |
+| Silent quality regressions | Phase 12 replay + live eval suites |
 | Provider config errors | Validate at startup; fail fast with clear message |

@@ -74,7 +74,7 @@ flowchart TB
 
 | Tier | Lifetime | the-loop storage | Claude/Cursor analogue |
 |------|----------|------------------|------------------------|
-| **1. Working** | Single turn / active session | `TaskState.messages`, `ContextPipeline`, Restate K/V | LLM context window |
+| **1. Working** | Single turn / active session | `LoopState` messages (`msg:*` keys), `ContextPipeline`, Restate K/V | LLM context window |
 | **2. Episodic** | Session → months | Append-only `episodes` + artifact files + journal | Conversation history, `claude-progress.txt` |
 | **3. Semantic** | Months → years | `facts` table + vector index | MEMORY.md facts, user preferences |
 | **4. Procedural** | Versioned in git | `AGENTS.md`, skills, agent YAML | CLAUDE.md, skills, learned playbooks |
@@ -89,7 +89,7 @@ flowchart TB
 |----------------|---------------|
 | `ContextPipeline` + microcompact | Working memory budget management |
 | `artifacts/{session}/scratchpad.md` | Episodic handoff artifact (Claude `claude-progress.txt`) |
-| Restate Session K/V `task_state` | Working + checkpoint for active run |
+| Restate Session K/V `loop_state` + `msg:*` | Working + checkpoint for active run |
 | Subagent `SubagentReport.summary` only | Context firewall — episodic detail stays in child scope |
 | `config/skills/` + `AGENTS.md` | Procedural memory (progressive disclosure) |
 | `write_todos` tool | Session procedural scratchpad |
@@ -209,11 +209,14 @@ CREATE TABLE memory_episodes (
     session_id  TEXT NOT NULL,
     summary     TEXT NOT NULL,
     outcome     TEXT,           -- success | failed | partial
-  embedding   vector(1536),     -- pgvector; model from config
+    source      TEXT NOT NULL DEFAULT 'agent',  -- agent | user | untrusted (derived from tool/web/MCP content)
+    embedding   vector(1536),   -- dimension MUST equal the configured embedder (see below)
+    embed_model TEXT NOT NULL,  -- re-embed job when the embedder changes
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
     expires_at  TIMESTAMPTZ
 );
-CREATE INDEX ON memory_episodes USING ivfflat (embedding vector_cosine_ops);
+CREATE INDEX ON memory_episodes USING hnsw (embedding vector_cosine_ops);
+CREATE INDEX ON memory_episodes (tenant_id, user_id, project_id, created_at DESC);
 
 -- Semantic: deduped facts
 CREATE TABLE memory_facts (
@@ -227,9 +230,12 @@ CREATE TABLE memory_facts (
     source_session_id TEXT,
     valid_from  TIMESTAMPTZ NOT NULL DEFAULT now(),
     valid_until TIMESTAMPTZ,      -- NULL = still valid (Zep-style validity)
+    source      TEXT NOT NULL DEFAULT 'agent',
     embedding   vector(1536),
-    UNIQUE (tenant_id, user_id, project_id, key)
+    embed_model TEXT NOT NULL,
+    UNIQUE NULLS NOT DISTINCT (tenant_id, user_id, project_id, key)   -- PG15+
 );
+CREATE INDEX ON memory_facts USING hnsw (embedding vector_cosine_ops);
 
 -- Procedural: agent-editable playbook snippets (optional v1.1)
 CREATE TABLE memory_playbooks (
@@ -243,6 +249,14 @@ CREATE TABLE memory_playbooks (
 ```
 
 **Why `key` on facts:** Enables deterministic upsert without embedding collision.
+
+**Why `NULLS NOT DISTINCT`:** `project_id` is nullable (user-level facts); with a plain `UNIQUE`, Postgres treats NULLs as distinct, so the same user-level key could be inserted twice and upsert dedup silently fails.
+
+**Why HNSW, not IVFFlat:** IVFFlat builds its clusters from the rows present at index creation — on an empty, growing table recall degrades until a rebuild. HNSW (pgvector ≥ 0.5) needs no training and handles incremental inserts.
+
+**Embedding dimension:** `vector(N)` is fixed per column. Set N from the configured embedder in the migration (e.g. 1536 for `text-embedding-3-small`, 1024 for many open models) and store `embed_model`; changing embedders requires a re-embed job, never mixed dimensions.
+
+**Hybrid search:** add a `tsvector` generated column on `content`/`summary` with a GIN index and merge BM25-style and vector scores (reciprocal rank fusion) — exact identifiers (file names, error codes) are poorly served by embeddings alone.
 
 **Migrations:** `sqlx migrate` or `refinery` in `the-loop-memory` crate; Job in GitOps applies migrations on deploy.
 
@@ -309,11 +323,12 @@ Extract:
 ### Restate implementation
 
 ```rust
-// Session handler — on Done or every N turns
+// Session handler — on Done or every N turns; also from the `pre_compact` hook so facts
+// are extracted before compaction discards detail
 async fn consolidate_memory(
     ctx: &ObjectContext<'_>,
     scope: &MemoryScope,
-    transcript: &[ChatMessage],
+    transcript: &[Message],
 ) -> Result<(), HandlerError> {
     let extracted = ctx
         .run(|| memory_extractor.extract(transcript))
@@ -402,7 +417,8 @@ consolidation:
 recall:
   top_k: 8
   max_tokens: 2000
-  embed_provider: openai_compatible  # or local fastembed
+  embedder: embedder                 # alias from config/models.yaml (role `embedder`); or `local:fastembed`
+  embedding_dim: 1536                # must match migration
 
 injection:
   auto_inject_on_turn: false
@@ -457,9 +473,12 @@ Add to `deploy/base/`:
 
 | Hook | Action | Why |
 |------|--------|-----|
-| `pre_remember` | PII regex redact | Write-time redaction ([memory spec](https://geodocs.dev/ai-agents/agent-memory-pattern-spec)) |
+| `pre_remember` | PII/secret regex redact | Write-time redaction ([memory spec](https://geodocs.dev/ai-agents/agent-memory-pattern-spec)) |
+| `pre_remember` | Tag `source: untrusted` if the turn consumed untrusted tool/web/MCP content | **Memory poisoning:** an injected instruction saved as a "fact" would re-enter every future session |
 | `post_remember` | Audit log span | EU AI Act traceability |
 | `pre_recall` | Scope check | Prevent cross-tenant leak |
+
+Recalled records are returned as **tool results** (untrusted data, spec §13), never merged into the system prompt; `untrusted` records are excluded from `MEMORY.md` index generation and auto-inject.
 
 **TTL eviction:** Scheduled Restate service or Postgres `pg_cron` — drop `expires_at < now()`.
 
@@ -497,6 +516,9 @@ Add to `deploy/base/`:
 | `consolidate_durable` | replay does not double-write episodes |
 | `recall_top_k` | respects token cap |
 | `file_store_roundtrip` | no DB CI |
+| `user_level_fact_dedup_null_project` | `project_id = NULL` upsert does not duplicate |
+| `untrusted_not_auto_injected` | `source: untrusted` excluded from MEMORY.md / auto-inject |
+| `hybrid_recall_exact_identifier` | Query by error code finds record via full-text when vectors miss |
 
 Use **testcontainers** Postgres in integration tests.
 

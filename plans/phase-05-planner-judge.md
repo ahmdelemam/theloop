@@ -10,9 +10,11 @@ Implement **Planner / Executor / Judge** separation — harness standard #10. Th
 
 ## Acceptance criteria
 
-- [ ] `Planner` service produces structured `TaskPlan` from user goal
-- [ ] `Judge` service evaluates work before session marks `Done`
-- [ ] Planner uses capable model; Judge uses same or different model (configurable)
+- [ ] Session mode routing: `direct` (single loop, default) vs `orchestrated` (plan → workers → judge)
+- [ ] `Planner` service produces structured `TaskPlan` from user goal (strict JSON schema)
+- [ ] Verification runs **deterministic checks first** (tests, lint, build from plan `checks`), then the `Judge`
+- [ ] `Judge` gets read-only tools to inspect evidence (diffs, files, check output) — it does not grade from summaries alone
+- [ ] Planner uses capable model; Judge model configurable (prefer a different family than workers)
 - [ ] Judge can return `Revise { feedback }` causing re-plan or re-execute
 - [ ] Max judge iterations guardrail (default 3)
 
@@ -33,6 +35,24 @@ Production harnesses use:
 
 LangChain Deep Agents: `write_todos` for planning. OpenAI Deep Research: planner → parallel researchers → writer. We add explicit **Judge** gate before completion.
 
+### When to orchestrate (mode routing)
+
+Anthropic's "Building effective agents" guidance: start with the simplest pattern that works. A single loop with `write_todos` handles most coding tasks well; orchestration adds latency and cost and only pays off for broad, parallelizable work.
+
+| Mode | Selected when | Flow |
+|------|---------------|------|
+| `direct` (default) | Normal requests | Main agent loop (Phase 2/3) with `write_todos`, optional `spawn_subagent`, `Stop` hook runs deterministic checks |
+| `orchestrated` | `--mode orchestrated`, agent config, or the main agent calls `escalate_to_plan(reason)` | Planner → waves (Phase 6) → synthesis → verify → Judge |
+
+**Why default `direct`:** per-step planners on simple tasks waste tokens and often perform worse than one capable agent with good tools.
+
+### Verification order (cheap and objective first)
+
+1. **Deterministic checks** from `TaskPlan.checks` / agent config (e.g. `cargo test`, `cargo clippy -D warnings`) executed in the sandbox — pass/fail is not up to an LLM.
+2. **Judge LLM** with read-only tools (`read_file`, `grep`, `git_diff`) and the check outputs — evaluates rubric items checks can't cover (requirements met, no scope creep).
+
+"Agents skew positive when grading their own work" applies to judges reading only the worker's summary too — the judge must look at evidence.
+
 ### Restate orchestrator-worker pattern
 
 Official pattern: [Orchestrator-Worker](https://docs.restate.dev/ai/patterns/workflow-orchestrator)
@@ -50,7 +70,8 @@ Official pattern: [Orchestrator-Worker](https://docs.restate.dev/ai/patterns/wor
 #[derive(Serialize, Deserialize, Clone, JsonSchema)]
 pub struct TaskPlan {
     pub steps: Vec<PlanStep>,
-    pub success_criteria: String,
+    pub success_criteria: Vec<String>,   // rubric items, individually gradable
+    pub checks: Vec<String>,             // deterministic commands, e.g. "cargo test -p parser"
 }
 
 #[derive(Serialize, Deserialize, Clone, JsonSchema)]
@@ -59,9 +80,11 @@ pub struct PlanStep {
     pub description: String,
     pub agent_type: String,
     pub depends_on: Vec<String>,
+    pub writes: bool,                    // drives workspace mode in Phase 6 (Isolated if parallel writer)
 }
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, JsonSchema)]
+#[serde(tag = "verdict", rename_all = "snake_case")]
 pub enum JudgeVerdict {
     Approve { summary: String },
     Revise { feedback: String, focus_steps: Vec<String> },
@@ -69,7 +92,7 @@ pub enum JudgeVerdict {
 }
 ```
 
-Use `schemars` + `response_format: json_object` for planner output (Phase 1 `chat_structured`).
+Use `schemars` + strict `json_schema` response format via Phase 1 `complete_structured`. **Why `#[serde(tag = "verdict")]`:** internally-tagged enums produce a flat JSON object schema that strict structured-output modes accept; serde's default externally-tagged form often does not.
 
 ---
 
@@ -92,19 +115,18 @@ pub struct PlanRequest {
 
 ```rust
 async fn plan(&self, ctx: Context<'_>, req: PlanRequest) -> Result<TaskPlan, HandlerError> {
-    let prompt = include_str!("../../../config/prompts/planner.md");
-    let request = ChatRequest {
-        model: req.model.unwrap_or_else(default_planner_model),
-        messages: vec![
-            system(prompt),
-            user(format!("Goal: {}\n\nContext: {}", req.goal, req.context.unwrap_or_default())),
-        ],
-        response_format: Some(ResponseFormat::json_schema(TaskPlan::schema())),
-        ..Default::default()
+    let prompt = self.app.prompts.get("planner")?;            // loaded from config/prompts at startup
+    let model = self.app.models.resolve(req.model.as_deref().unwrap_or("planner"))?;
+    let request = ModelRequest {
+        model: model.id.clone(),
+        system: prompt,
+        messages: vec![Message::user(format!("Goal: {}\n\nContext: {}", req.goal, req.context.unwrap_or_default()))],
+        ..ModelRequest::default_for(&model)
     };
 
     let plan = ctx
-        .run(|| gateway.chat_structured::<TaskPlan>(request))
+        .run(|| complete_structured::<TaskPlan>(&*provider, &model.caps, request))
+        .name("planner.plan")
         .await?;
 
     // Validate: no empty steps, valid agent_types, acyclic depends_on
@@ -134,24 +156,30 @@ pub trait Judge {
 
 pub struct JudgeRequest {
     pub goal: String,
-    pub success_criteria: String,
+    pub success_criteria: Vec<String>,
     pub plan: TaskPlan,
-    pub results: HashMap<String, SubagentReport>,  // step_id -> report
+    pub results: BTreeMap<String, SubagentReport>,  // step_id -> report (ordered: deterministic prompt)
+    pub check_results: Vec<CheckResult>,
     pub final_synthesis: Option<String>,
 }
 ```
 
-### Judge has **no tools** — pure LLM evaluation
+### Judge has **read-only tools** — evaluates evidence, not claims
 
 ```yaml
 # config/agents.yaml addition
 agents:
   judge:
     description: "Evaluate task completion against criteria"
+    model: judge
+    workspace: shared_read_only
     tools:
-      allow: []
-    max_turns: 1
+      allow: [read_file, grep, glob_search, git_diff]
+    max_turns: 8
+    final_output: JudgeVerdict   # loop ends when the model returns a schema-valid verdict
 ```
+
+`JudgeRequest` also carries `check_results: Vec<CheckResult { command, exit_code, output_tail }>` from the deterministic verification step. A failing check yields `Revise` without spending a judge call.
 
 ### Verdict handling in Session `run`
 
@@ -187,12 +215,13 @@ match verdict {
 
 DR docs: [different gateway models per node](https://docs.datarobot.com/latest/en/docs/agentic-ai/agentic-develop/agentic-llm-providers-metadata.html)
 
+Roles map to aliases in the single model registry `config/models.yaml` ([spec §12](agent-loop-spec.md)):
+
 ```yaml
-# config/models.yaml
-defaults:
-  planner: "datarobot/anthropic/claude-sonnet-4-5-20250929"
-  judge: "datarobot/anthropic/claude-sonnet-4-5-20250929"
-  worker: "datarobot/azure/gpt-5-mini-2025-08-07"
+roles:
+  planner: sonnet
+  judge: sonnet     # ideally a different family than `worker` to reduce self-preference bias
+  worker: fast
 ```
 
 ---
@@ -200,12 +229,17 @@ defaults:
 ## Session flow (updated)
 
 ```
+direct mode (default):
+  main loop → Stop hook runs checks → (fail: continue with check output) → Done
+
+orchestrated mode:
 1. Planner.plan(goal) -> TaskPlan
 2. For each step wave (Phase 6): Worker.execute
 3. Synthesize results (ctx.run LLM)
-4. Judge.evaluate -> Approve | Revise | Reject
-5. If Revise: goto 1 or 2 with feedback
-6. Done
+4. Run deterministic checks in sandbox
+5. Judge.evaluate(evidence + check results) -> Approve | Revise | Reject
+6. If Revise: re-run focus_steps (or re-plan) with feedback; max 3
+7. Done
 ```
 
 ---
@@ -218,6 +252,9 @@ defaults:
 | `plan_rejects_unknown_agent` | validate_plan errors |
 | `judge_revise_loops_max_3` | 4th revise → Failed |
 | `judge_approve_sets_done` | Status transition |
+| `failing_check_skips_judge` | Check exit≠0 → Revise without judge LLM call |
+| `direct_mode_default` | No planner call for a plain `submit` |
+| `verdict_schema_strict` | `JudgeVerdict` schema accepted by strict structured output |
 
 ---
 

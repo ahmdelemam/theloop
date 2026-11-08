@@ -34,7 +34,7 @@ References:
 - [k3d documentation](https://k3d.io/)
 - [Local Flux + k3d guide](https://oneuptime.com/blog/post/2026-03-13-how-to-set-up-a-local-flux-test-environment-with-k3d/view)
 
-**Why Flux over Argo CD (for v1):** Flux is CNCF-graduated, native Kustomize/Helm/OCI, strong multi-repo patterns. Either works; we pick Flux for Kustomize-first layout. ADR-006 documents choice.
+**Why Flux over Argo CD (for v1):** Flux is CNCF-graduated, native Kustomize/Helm/OCI, strong multi-repo patterns. Either works; we pick Flux for Kustomize-first layout. ADR-005 documents choice.
 
 ---
 
@@ -53,8 +53,8 @@ deploy/
 ├── base/                        # shared manifests
 │   ├── namespace.yaml
 │   ├── restate/
-│   │   ├── deployment.yaml
-│   │   ├── service.yaml
+│   │   ├── helmrelease.yaml     # Restate Helm chart (StatefulSet + PVC), pinned version
+│   │   ├── register-job.yaml    # restate deployments register (after worker ready)
 │   │   └── kustomization.yaml
 │   ├── worker/
 │   │   ├── deployment.yaml
@@ -95,7 +95,8 @@ deploy/
 | Feature | Why |
 |---------|-----|
 | **Local registry** (`k3d-registry.localhost:5111`) | Push worker/sandbox images without Docker Hub; Flux pulls from in-cluster registry |
-| **Port map `8080:80@loadbalancer`** | Restate ingress reachable at `localhost:8080` like compose |
+| **Port map `8080:8080@loadbalancer`** | Restate ingress reachable at `localhost:8080` like compose (Restate Service type `LoadBalancer` on 8080 via k3s ServiceLB) |
+| **Host Docker socket volume** | Only needed for the local `DockerSandboxBackend` path — k3d nodes run containerd, so the pod can only reach Docker if the node mounts the host socket |
 | **Disable Traefik** (k3d arg) | We expose Restate via LoadBalancer/NodePort explicitly — fewer conflicts |
 | **1 server + 1 agent** | Enough for Restate + worker + test sandboxes; scale agents for parallel tests |
 
@@ -105,13 +106,11 @@ deploy/
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Why: named registry persists across cluster recreates
+# Why: named registry created separately persists across cluster recreates (keeps pushed images)
 k3d registry create the-loop-registry.localhost --port 5111 2>/dev/null || true
 
-# Why: config file = reproducible cluster (committed to git)
-k3d cluster create the-loop \
-  --config deploy/k3d/cluster.yaml \
-  --registry-use k3d-the-loop-registry.localhost:5111
+# Why: config file = reproducible cluster (committed to git); it references the registry, does not create it
+k3d cluster create --config deploy/k3d/cluster.yaml
 
 kubectl config use-context k3d-the-loop
 ```
@@ -126,14 +125,19 @@ metadata:
 servers: 1
 agents: 1
 ports:
-  - port: 8080:80
+  - port: 8080:8080          # Restate ingress (LoadBalancer service on 8080)
     nodeFilters:
       - loadbalancer
+  - port: 9070:9070          # Restate admin UI
+    nodeFilters:
+      - loadbalancer
+volumes:
+  - volume: /var/run/docker.sock:/var/run/docker.sock   # local DockerSandboxBackend only
+    nodeFilters:
+      - agent:*
 registries:
-  create:
-    name: the-loop-registry.localhost
-    host: "0.0.0.0"
-    hostPort: "5111"
+  use:
+    - k3d-the-loop-registry.localhost:5111
 options:
   k3d:
     wait: true
@@ -200,49 +204,56 @@ spec:
 
 ### Restate in Kubernetes
 
-**Why Helm or raw manifests:** Restate publishes container images; we pin `docker.restate.dev/restatedev/restate:1.6` in deployment.
+**Options (pick in ADR-005):**
 
-Key env:
-- Persistent volume for Restate data (local: `emptyDir` ok; prod: PVC)
-- Service `ClusterIP` for worker registration
-- Ingress or LoadBalancer for ingress `:8080`
+| Option | When | Notes |
+|--------|------|-------|
+| **Restate Helm chart** (`restatedev/restate-helm`) via Flux `HelmRelease` | v1 default | Single-node **StatefulSet** + PVC; pin chart + image version |
+| **Restate Operator** (`RestateCluster` + `RestateDeployment` CRDs) | When running multiple worker versions | Operator registers worker deployments automatically and keeps old versions until their invocations drain |
+| Raw manifests | Not recommended | Restate is stateful — must be a StatefulSet with a PVC, not a Deployment |
 
-Worker registers via init container or Job:
+Key settings:
+- PVC for Restate data (local k3d: `local-path` storage class; prod: replicated storage)
+- Service `ClusterIP` for admin/worker traffic; `LoadBalancer` on 8080 for ingress
+- Pin `docker.restate.dev/restatedev/restate` to the version in the ADR-002 compatibility matrix
+
+Worker registration (Helm path) via a Flux-managed Job after worker rollout:
 
 ```bash
-restate deployments register http://the-loop-worker.the-loop.svc:9080 --force --yes
+restate deployments register http://the-loop-worker.the-loop.svc:9080 --yes
 ```
 
-**Why init Job:** Registration must happen after worker pod is ready; Job retries.
+**Why a Job (or operator):** registration must happen after the worker pod is ready; the Job retries. **Drop `--force`** outside local dev: forcing re-registration of a changed handler interface over in-flight invocations breaks their replay — register the new revision as a new deployment instead (operator does this automatically).
 
 ### Worker deployment
 
 ```yaml
 env:
-  - name: LLM_PROVIDER
-    valueFrom:
-      configMapKeyRef:
-        name: the-loop-config
-        key: llm.provider
+  - name: THE_LOOP_CONFIG_DIR
+    value: /etc/the-loop/config          # ConfigMap mount (llm.yaml, models.yaml, sandbox.yaml, ...)
   - name: DATAROBOT_API_KEY
     valueFrom:
       secretKeyRef:
         name: the-loop-secrets
         key: datarobot_api_key
-  - name: SANDBOX_BACKEND
-    value: docker  # or kubernetes when using Job sandbox
+  - name: THE_LOOP_SANDBOX_BACKEND
+    value: docker  # local overlay; production overlay patches to kubernetes
 volumeMounts:
   - name: docker-sock
-    mountPath: /var/run/docker.sock  # why: DockerSandboxBackend from pod
+    mountPath: /var/run/docker.sock  # local overlay only — node mounts host socket (cluster.yaml volumes)
 ```
 
-**Why Docker socket mount (local k3d):** Worker uses `DockerSandboxBackend` without implementing K8s Job sandbox yet. **Production overlay** should switch to `kubernetes` backend + RBAC — no socket mount.
+**Why Docker socket mount (local k3d):** Worker uses `DockerSandboxBackend` without implementing K8s Job sandbox yet. Sandboxes run on the **host** Docker daemon, so the workspace must be a **named Docker volume**, not a bind mount — pod paths don't exist on the host (Phase 2 backend rules). **Production overlay** switches to `kubernetes` backend + RBAC — no socket mount (socket access = root on the node).
+
+Env var names match `.env.example` and Phase 8 figment mapping (`THE_LOOP_*` aliases, `THE_LOOP__SECTION__KEY` overrides).
 
 ### ConfigMaps from repo config
 
 Flux Kustomize `configMapGenerator` embeds `config/llm.yaml` and `config/sandbox.yaml`:
 
 **Why ConfigMap not env-only:** Full structured config; matches figment load in app.
+
+**Rollout safety:** worker Deployment uses `terminationGracePeriodSeconds: 120` and a `preStop` sleep so Restate stops routing before the pod exits; in-flight invocations resume on the new pod from the journal. Handler-interface changes require a new deployment revision (see Restate section).
 
 ---
 

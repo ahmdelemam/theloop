@@ -14,8 +14,11 @@ Implement the **Agent tool** pattern from Claude Code and Cursor: parent delegat
 - [ ] `Worker` Restate service with `execute(SubagentHandoff) -> SubagentReport`
 - [ ] Subagent runs own `QueryLoop` with restricted tools per `config/agents.yaml`
 - [ ] Parent receives summary ≤ `report_max_tokens` (default 2000)
-- [ ] Tool allowlists enforced (explore agent cannot `write_file`)
-- [ ] Subagent invocation journaled as Restate service call
+- [ ] Tool allowlists enforced (explore agent cannot `write_file`); effective policy = parent ∩ agent YAML
+- [ ] Subagent invocation journaled as Restate service call; `spawn_subagent` is a `ToolKind::Durable` tool executed by the runtime (never inside `ctx.run`)
+- [ ] Handoff carries `depth` and `budget_remaining`; child usage deducted from parent
+- [ ] Child failures return a `SubagentReport { status: Failed }` tool result, not a parent crash
+- [ ] Cancelling the parent cancels in-flight children (Restate propagation) and their sandboxes are cleaned up
 
 ---
 
@@ -68,15 +71,21 @@ pub struct SubagentHandoff {
     pub task: String,              // delegated prompt
     pub context_summary: String,   // compressed parent context
     pub artifacts: Vec<ArtifactRef>,
+    pub depth: u32,                // parent depth + 1; reject if > max_spawn_depth
+    pub budget_remaining: Budget,  // tokens / cost / turns the child may use
+    pub parent_policy: PermissionPolicySnapshot, // child effective policy = parent ∩ agent YAML
+    pub workspace: WorkspaceMode,  // SharedReadOnly | Shared | Isolated (see below)
 }
 
 #[derive(Serialize, Deserialize, Clone)]
 pub struct SubagentReport {
     pub subagent_id: String,
     pub agent_type: String,
-    pub status: SubagentStatus,    // Success | Failed | Cancelled
+    pub status: SubagentStatus,    // Success | Incomplete | Failed | Cancelled
     pub summary: String,           // max report_max_tokens
     pub artifacts: Vec<ArtifactRef>,
+    pub files_changed: Vec<String>,// lets parent verify / review without reading the transcript
+    pub usage: Usage,              // deducted from parent budget
     pub error: Option<String>,
 }
 
@@ -89,6 +98,18 @@ pub struct ArtifactRef {
 
 **Why `context_summary` not full history:** Context firewall — child gets goal slice + prior results summary, not parent's raw tool logs.
 
+**Why `depth` field (not a marker in the id):** explicit, typed, and checked in one place; string markers are easy to forge or forget.
+
+### Workspace sharing
+
+| Mode | Used by | Sandbox |
+|------|---------|---------|
+| `SharedReadOnly` | `explore` | Parent's container/volume; write tools not in allowlist |
+| `Shared` | single `implement` child (sequential) | Parent's container/volume — child edits are visible to parent immediately |
+| `Isolated` | parallel writers (Phase 6) | New container on a **git worktree/branch** of the parent workspace; merged back by parent |
+
+Child never destroys a `Shared*` sandbox; it destroys its own `Isolated` sandbox (in `ctx.run`) before returning.
+
 ---
 
 ## `config/agents.yaml`
@@ -96,19 +117,20 @@ pub struct ArtifactRef {
 ```yaml
 agents:
   explore:
-    description: "Read-only codebase exploration"
-    model: null  # null = inherit parent model
+    description: "Read-only codebase exploration"   # shown to the parent model in spawn_subagent schema
+    model: fast  # alias/role from config/models.yaml; null = inherit parent model
     system_prompt_file: config/prompts/explore.md
+    workspace: shared_read_only
     tools:
-      allow: [read_file, glob_search, grep, list_skills, load_skill]
-      deny: [write_file, shell, spawn_subagent]
+      allow: [read_file, glob_search, grep, load_skill]
+      deny: [write_file, edit_file, shell, spawn_subagent]
     max_turns: 20
     report_max_tokens: 2000
 
   implement:
     description: "Write and edit code in session workspace"
     tools:
-      allow: [read_file, write_file, glob_search, grep, shell, write_todos]
+      allow: [read_file, edit_file, write_file, glob_search, grep, shell, write_todos, load_skill]
       deny: [spawn_subagent]  # prevent unbounded recursion in v1
     max_turns: 40
     sandbox:
@@ -117,7 +139,7 @@ agents:
   general:
     description: "General-purpose worker"
     tools:
-      allow: [read_file, write_file, glob_search, grep, shell, write_todos, read_scratchpad]
+      allow: [read_file, edit_file, write_file, glob_search, grep, shell, write_todos, load_skill, read_scratchpad]
     max_turns: 30
 ```
 
@@ -148,39 +170,34 @@ pub trait Worker {
 ### `execute` handler
 
 ```rust
-async fn execute(&self, ctx: Context<'_>, handoff: SubagentHandoff) -> Result<SubagentReport, HandlerError> {
-    let config = AgentConfig::load("config/agents.yaml")?;
-    let agent_def = config.get(&handoff.agent_type)?;
+async fn execute(&self, ctx: Context<'_>, Json(handoff): Json<SubagentHandoff>) -> Result<Json<SubagentReport>, HandlerError> {
+    let agent_def = self.app.agents.get(&handoff.agent_type)?;           // loaded + validated at startup
+    if handoff.depth > self.app.limits.max_spawn_depth {
+        return Err(TerminalError::new("max spawn depth exceeded").into());
+    }
 
-    let sandbox = sandbox_backend
-        .create(SandboxCreateOptions { session_id: handoff.parent_session_id.clone(), .. })
-        .await?;
-    let registry = ToolRegistry::for_agent(agent_def, sandbox.clone(), sandbox_backend.clone());
+    let sandbox = match handoff.workspace {
+        WorkspaceMode::Isolated => ensure_sandbox(&ctx, &self.app, &handoff.subagent_id).await?, // ctx.run, idempotent
+        _ => self.app.sandbox_for_session(&handoff.parent_session_id),   // attach to parent's
+    };
+    let policy = agent_def.policy().intersect(&handoff.parent_policy);
 
-    let system_prompt = format!(
-        "{}\n\n## Task\n{}\n\n## Context from parent\n{}",
-        load_prompt_file(&agent_def.system_prompt_file)?,
-        handoff.task,
-        handoff.context_summary,
-    );
+    // Static system prompt (cache-friendly); task + parent context go in the first user message.
+    let mut st = LoopState::new_subagent(&handoff, agent_def, sandbox, policy);
+    st.push_user(format!("## Task\n{}\n\n## Context from parent\n{}", handoff.task, handoff.context_summary));
 
-    let mut session = SessionState::new_subagent(&handoff);
-    let outcome = run_query_loop_durable(&ctx, &registry, &permissions, system_prompt, &mut session).await?;
+    let mut rt = WorkerRuntime::new(&ctx, self.app.clone(), handoff.budget_remaining.clone());
+    let outcome = self.app.query_loop_for(agent_def).drive(&mut rt, &mut st).await;
 
-    let summary = ctx
-        .run(|| summarize_report(&outcome, agent_def.report_max_tokens))
-        .await?;
-
-    Ok(SubagentReport {
-        subagent_id: handoff.subagent_id,
-        agent_type: handoff.agent_type,
-        status: SubagentStatus::Success,
-        summary,
-        artifacts: collect_artifacts(&sandbox),
-        error: None,
-    })
+    let report = build_report(&ctx, &self.app, &handoff, &st, outcome, agent_def.report_max_tokens).await?; // summary via ctx.run
+    if handoff.workspace == WorkspaceMode::Isolated && !keep_for_merge(&report) {
+        destroy_sandbox(&ctx, &self.app, &handoff.subagent_id).await?;
+    }
+    Ok(Json(report))    // Failed/Incomplete are reports, not handler errors
 }
 ```
+
+**Why `Worker` never yields segments:** subagents are bounded (`max_turns` ≤ 40) so a single invocation is fine; `WorkerRuntime::should_yield` returns false. If subagents grow long-running, promote them to their own Virtual Object keyed by `subagent_id`.
 
 ---
 
@@ -205,27 +222,28 @@ async fn execute(&self, ctx: Context<'_>, handoff: SubagentHandoff) -> Result<Su
 ### Execution in parent handler
 
 ```rust
-async fn spawn_subagent(ctx: &ObjectContext<'_>, args: SpawnArgs) -> Result<ToolResult, ToolError> {
-    let handoff = SubagentHandoff {
-        parent_session_id: ctx.key().to_string(),
-        subagent_id: ctx.rand_uuid().to_string(),
-        agent_type: args.agent_type,
-        task: args.task,
-        context_summary: build_handoff_summary(&state)?,
-        artifacts: list_relevant_artifacts(&state)?,
-    };
-
-    let report = ctx
+// RestateRuntime::spawn_subagent — called by the loop for ToolKind::Durable "spawn_subagent"
+async fn spawn_subagent(&mut self, handoff: SubagentHandoff) -> Result<SubagentReport, HarnessError> {
+    self.emit(AgentEvent::SubagentStarted { subagent_id: handoff.subagent_id.clone(), agent_type: handoff.agent_type.clone() });
+    let report = self.ctx
         .service_client::<WorkerClient>()
-        .execute(handoff)
+        .execute(Json(handoff))
         .call()
-        .await?;
-
-    Ok(ToolResult::text(report.summary))
+        .await
+        .map(|Json(r)| r)?;
+    self.budget.deduct(&report.usage);
+    Ok(report)
 }
+
+// The loop builds the handoff (subagent_id from rt.uuid(), depth = st.depth + 1,
+// budget_remaining = st.budget.remaining(), context_summary = build_handoff_summary(st))
+// and renders the report as the tool result:
+//   "status: success\nfiles_changed: [...]\n\n<summary>\n\nartifacts: [...]"
 ```
 
-**Why service call not nested loop in-process:** Durable RPC boundary; independent retry; future: scale workers on separate nodes.
+**Why service call not nested loop in-process:** Durable RPC boundary; independent retry; cancellation propagates parent → child; future: scale workers on separate nodes.
+
+**Why `spawn_subagent` is never inside `ctx.run`:** Restate forbids context calls inside a run closure; that is why the tool is `ToolKind::Durable` and dispatched by the runtime ([spec §5.1](agent-loop-spec.md)).
 
 ---
 
@@ -247,8 +265,9 @@ Matches Claude's 1–2K token return discipline.
 ## Recursion policy (v1)
 
 - `implement` and `explore` **deny** `spawn_subagent`
-- Only `general` parent session can spawn
-- Max spawn depth: 1 (enforced in tool — reject if `parent_session_id` contains subagent marker)
+- Only the **main session agent** can spawn (`general` as a *child* also denies `spawn_subagent` in v1)
+- Max spawn depth: 1 (`handoff.depth` checked in `Worker::execute` and in the tool before calling)
+- Max concurrent children per session: `limits.max_parallel_workers` (Phase 6)
 
 Phase 6 may allow explore → spawn for parallel research.
 
@@ -259,9 +278,14 @@ Phase 6 may allow explore → spawn for parallel research.
 | Test | Asserts |
 |------|---------|
 | `explore_cannot_write` | write_file denied by permissions |
+| `child_cannot_exceed_parent_policy` | Parent denies `shell` → child with `shell` in YAML still denied |
 | `handoff_excludes_parent_tools` | Child messages don't contain parent tool dumps |
 | `report_respects_max_tokens` | Summary truncated |
+| `child_failure_is_tool_result` | Worker failure → parent sees `status: failed`, loop continues |
+| `budget_deducted` | Child usage reduces parent remaining budget |
+| `depth_limit_enforced` | depth 2 rejected |
 | `worker_service_call_journaled` | Integration: replay doesn't re-spawn |
+| `cancel_propagates_to_child` | Cancel parent → child invocation cancelled, isolated sandbox destroyed |
 
 ---
 

@@ -10,12 +10,14 @@ Implement **human oversight** — harness standard #4. Agents pause for approval
 
 ## Acceptance criteria
 
-- [ ] `request_approval` tool creates Restate awakeable and suspends handler
+- [ ] `PermissionPolicy` `Ask` decisions (Phase 2) route to `RestateRuntime::await_approval` — the primary approval path
+- [ ] `request_approval` tool (`ToolKind::Durable`) lets the model ask proactively
 - [ ] CLI `the-loop approve <session_id> --yes|--no` resolves awakeable
-- [ ] CLI `the-loop cancel <session_id>` cancels in-flight invocation
+- [ ] CLI `the-loop cancel <session_id>` cancels in-flight invocation via admin API; run handler compensates
 - [ ] Optional timeout on approval wait (default 24h)
-- [ ] Approval requests persisted in `TaskState` for status polling
-- [ ] Shared `Session/approve` handler resolves awakeable by ID
+- [ ] Pending approval persisted in `loop_state` **by the exclusive handler** before suspending, cleared after resume
+- [ ] Shared `Session/approve` handler only validates and resolves the awakeable (no state writes)
+- [ ] "Always allow this" decision adds a session-scoped allow rule
 
 ---
 
@@ -42,7 +44,8 @@ From [Human-in-the-loop pattern](https://docs.restate.dev/ai/patterns/human-in-t
 ```rust
 // Rust SDK (conceptual — verify exact API in restate-sdk docs)
 let (id, promise) = ctx.awakeable::<ApprovalDecision>();
-ctx.set("pending_approval", &PendingApproval { id: id.clone(), .. }).await?;
+header.pending_approval = Some(PendingApproval { awakeable_id: id.clone(), .. });
+ctx.set("loop_state", &Json(header.clone()));   // exclusive handler only
 
 // Notify user (durable side effect)
 ctx.run(|| notify_approval_requested(&session_id, &id)).await?;
@@ -89,22 +92,35 @@ Reference: [Workflows as Tools — awakeable example](https://docs.restate.dev/a
 }
 ```
 
-### Auto-trigger rules (hooks)
+### Policy-triggered approvals (primary path)
 
-Even if model doesn't call tool, **hooks** can force approval:
+Even if the model doesn't call `request_approval`, the **permission policy** forces it: `PermissionPolicy::decide` returns `Ask` for unmatched destructive tools in `Default` mode, for `ask` rules (e.g. `shell(git push*)`), and for `open_world` tools under the lethal-trifecta rule ([spec §13](agent-loop-spec.md)). The tool pipeline then calls `rt.await_approval(...)`:
 
 ```rust
-impl HarnessHooks for ProductionHooks {
-    fn pre_tool_use(&self, call: &ToolCall) -> Result<(), HookBlocked> {
-        if matches!(call.name.as_str(), "shell" | "write_file") && self.config.require_approval {
-            return Err(HookBlocked::RequiresApproval(/* ... */));
-        }
-        Ok(())
-    }
+// RestateRuntime
+async fn await_approval(&mut self, req: ApprovalRequest) -> Result<ApprovalDecision, HarnessError> {
+    let (id, promise) = self.ctx.awakeable::<Json<ApprovalDecision>>();
+    self.st_header.pending_approval = Some(PendingApproval::new(&id, &req, self.now()));
+    self.st_header.status = TaskStatus::AwaitingApproval;
+    self.flush_header();                                         // exclusive handler: ctx.set allowed
+    self.ctx.run(|| notify_approval_requested(&req, &id)).name("approval.notify").await?;
+
+    let timeout = self.ctx.sleep(self.app.hitl.timeout);
+    let decision = restate_sdk::select! {
+        d = promise => d?.0,
+        _ = timeout => ApprovalDecision::Rejected { by: "system".into(), reason: "approval timeout".into() },
+    };
+
+    self.st_header.pending_approval = None;                      // cleared here, not in `approve`
+    self.st_header.status = TaskStatus::Running;
+    self.flush_header();
+    Ok(decision)
 }
 ```
 
-Maps to Claude deny-first + prompt for approval.
+Rejected → the tool result is `is_error: "rejected by <by>: <reason>"`; the model continues with that information. Verify `select!` syntax against the pinned SDK.
+
+Maps to Claude Code permission prompts and Cursor approval categories.
 
 ---
 
@@ -122,8 +138,14 @@ pub struct PendingApproval {
 
 #[derive(Serialize, Deserialize, Clone)]
 pub enum ApprovalDecision {
-    Approved { by: String, note: Option<String> },
+    Approved { by: String, note: Option<String>, remember: Option<ApprovalScope> },
     Rejected { by: String, reason: String },
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+pub enum ApprovalScope {
+    ThisCall,
+    Session(Rule),   // e.g. shell(cargo test*) added to the session allow rules
 }
 ```
 
@@ -138,24 +160,21 @@ async fn approve(
     ctx: SharedObjectContext<'_>,
     req: ApproveRequest,
 ) -> Result<(), HandlerError> {
-    let pending: PendingApproval = ctx.get("pending_approval").await?
-        .ok_or(TerminalError::new("no pending approval"))?;
+    let header: LoopStateHeader = ctx.get::<Json<_>>("loop_state").await?.map(|j| j.0).unwrap_or_default();
+    let pending = header.pending_approval.ok_or(TerminalError::new("no pending approval"))?;
 
     if req.awakeable_id != pending.awakeable_id {
         return Err(TerminalError::new("awakeable id mismatch").into());
     }
 
-    ctx.resolve_awakeable(&req.awakeable_id, &req.decision)?;
-
-    let mut state: TaskState = ctx.get("task_state").await?.unwrap_or_default();
-    state.pending_approval = None;
-    ctx.set("task_state", &state).await?;
-
-    Ok(())
+    ctx.resolve_awakeable(&req.awakeable_id, Json(req.decision));
+    Ok(())   // no ctx.set here: shared handlers are read-only; run handler clears pending_approval
 }
 ```
 
-Verify exact `resolve_awakeable` API on `SharedObjectContext` in pinned `restate-sdk` version.
+**Why no state write:** `SharedObjectContext` cannot mutate state. The exclusive handler wakes up from the awakeable and clears `pending_approval` itself. Verify exact `resolve_awakeable` signature in the pinned `restate-sdk` version.
+
+**Parallel tool calls:** if two calls in one batch need approval, request them **sequentially** (one pending approval per session) — simpler UX and matches the single `pending_approval` slot.
 
 ---
 
@@ -210,9 +229,11 @@ POST /invocations/{id}/cancel
 
 Reference: [Cancel invocation](https://docs.restate.dev/admin-api/invocation/cancel-an-invocation)
 
-### State update
+### State update (compensation in the run handler)
 
-Shared `cancel` handler sets `TaskStatus::Cancelled` in K/V (best-effort if run handler still active). Cancel causes run handler to receive cancellation error on next await.
+There is no `cancel` handler: a shared handler cannot write state and an exclusive one would queue behind the running `submit`. The CLI looks up the active invocation (`restate invocations list` / admin API filtered by `Session` + key) and cancels it. Restate delivers the cancellation as a terminal error at the running handler's next await (including a suspended awakeable wait) and propagates it to child `Worker` invocations. `drive_and_settle` catches it and runs compensation ([spec §9.5](agent-loop-spec.md)): pair dangling tool uses with error results → `status = Cancelled` → destroy sandbox (`ctx.run`) → emit `Finished`.
+
+If the session is idle (no in-flight invocation), `cancel` is a no-op that prints the current status.
 
 ---
 
@@ -278,8 +299,11 @@ Durable via `ctx.run` — notification sent once on replay skip.
 |------|-------------|
 | `approval_blocks_until_resolve` | Integration with Restate |
 | `approval_timeout_rejects` | Sleep wins |
-| `cancel_sets_status` | Cancelled state |
-| `hook_forces_approval_on_shell` | pre_tool_use blocks |
+| `ask_rule_triggers_approval` | `shell(git push*)` → awakeable created |
+| `rejection_is_observation` | Rejected → `is_error` tool result, loop continues |
+| `remember_scope_adds_rule` | "Always allow" → next matching call auto-allowed |
+| `approve_handler_readonly` | `approve` performs no state writes; `submit` clears pending |
+| `cancel_while_awaiting_approval` | Cancel during suspension → Cancelled, sandbox destroyed |
 
 ---
 
@@ -291,7 +315,7 @@ High-risk AI obligations (Aug 2026) require **human oversight** artifacts. Appro
 - When
 - Model context snapshot ID (artifact ref)
 
-Document in `docs/DECISIONS.md` ADR-010.
+Document in `docs/DECISIONS.md` ADR-009.
 
 ---
 
@@ -305,6 +329,6 @@ Document in `docs/DECISIONS.md` ADR-010.
 
 ## Completion
 
-After Phase 9, the-loop v1 harness is **feature-complete** per master plan. v2 items: HTTP API, A2A, semantic memory, Restate Cloud production.
+After Phase 9, the core harness loop is **feature-complete**. Remaining v1 tracks: deployment ([Phase 10](phase-10-gitops-k3d.md)), memory ([Phase 11](phase-11-agent-memory.md)), evals ([Phase 12](phase-12-evals.md)). v2 items: HTTP API, A2A, Restate Cloud production.
 
 → [00-master-plan.md](00-master-plan.md)
