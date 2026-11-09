@@ -29,9 +29,11 @@ enum Command {
         /// (dev convenience; uses the compose `extra_hosts` mapping).
         #[arg(long)]
         register: bool,
-        /// Restate ingress used for registration.
-        #[arg(long, default_value = "http://localhost:8080")]
-        ingress: String,
+        /// Restate admin URL — deployment registration goes to the ADMIN
+        /// port (server 1.6 accepts POST /deployments on :9070, not on the
+        /// ingress :8080).
+        #[arg(long, default_value = "http://localhost:9070")]
+        admin: String,
         /// Override `config/sandbox.yaml` backend (docker | local_fs).
         #[arg(long)]
         sandbox_backend: Option<String>,
@@ -111,7 +113,7 @@ async fn run(command: Command) -> anyhow::Result<()> {
         Command::Serve {
             addr,
             register,
-            ingress,
+            admin,
             sandbox_backend,
         } => {
             let repo_root = std::env::current_dir()?;
@@ -122,26 +124,44 @@ async fn run(command: Command) -> anyhow::Result<()> {
                 the_loop_restate::AppState::load(&repo_root).map_err(anyhow::Error::msg)?
             };
             let addr: std::net::SocketAddr = addr.parse()?;
+            let serve = tokio::spawn(async move {
+                the_loop_restate::serve(app, addr).await;
+            });
             if register {
+                // Restate dials the deployment URI during registration to
+                // discover the service — the worker must already be
+                // listening. Serve first (spawned above), then register with
+                // a short retry loop for the bind.
                 let port = addr.port();
                 let uri = format!("http://host.docker.internal:{port}");
                 let client = reqwest::Client::new();
-                let resp = client
-                    .post(format!("{}/deployments", ingress.trim_end_matches('/')))
-                    .json(&serde_json::json!({ "uri": uri, "force": true }))
-                    .send()
-                    .await?;
-                if !resp.status().is_success() {
-                    anyhow::bail!(
-                        "deployment registration failed: {} {}",
+                let mut last_err = String::new();
+                let mut ok = false;
+                for attempt in 0..10 {
+                    let resp = client
+                        .post(format!("{}/deployments", admin.trim_end_matches('/')))
+                        .json(&serde_json::json!({ "uri": uri, "force": true }))
+                        .send()
+                        .await?;
+                    if resp.status().is_success() {
+                        ok = true;
+                        println!("registered deployment {uri} with {admin}");
+                        break;
+                    }
+                    last_err = format!(
+                        "{} {}",
                         resp.status(),
                         resp.text().await.unwrap_or_default()
                     );
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                    let _ = attempt;
                 }
-                println!("registered deployment {uri} with {ingress}");
+                if !ok {
+                    anyhow::bail!("deployment registration failed: {last_err}");
+                }
             }
             println!("the-loop worker listening on {addr}");
-            the_loop_restate::serve(app, addr).await;
+            serve.await?;
             Ok(())
         }
         Command::Run {
