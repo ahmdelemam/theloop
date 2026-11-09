@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use common::*;
 use the_loop_harness::{AgentConfig, AgentDefinition, PermissionPolicy, QueryLoop};
-use the_loop_types::{PlanRequest, SessionMode, TaskStatus, WorkspaceMode};
+use the_loop_types::{PlanRequest, TaskStatus, WorkspaceMode};
 
 // ---------------------------------------------------------------------------
 // Fixtures
@@ -65,13 +65,23 @@ fn test_agents() -> AgentConfig {
     AgentConfig { agents }
 }
 
-/// The judge's read-only loop (hard rule 7): read_file/grep/glob_search/
-/// git_diff only, `shared_read_only` workspace, 8 turns.
-fn judge_loop(workspace_mount: std::path::PathBuf) -> QueryLoop {
+/// A subagent [`QueryLoop`] for the orchestrated worker steps — mirrors the
+/// `test_agents()` definitions (explore read-only, implement writes). Built
+/// the same way as [`judge_loop`], so the Worker resolves it from the seeded
+/// `subagent_loops` map instead of falling back to `from_config_for_subagent`
+/// (which would read the real repo config and pick the wrong provider).
+fn worker_loop(
+    agent_type: &str,
+    workspace: WorkspaceMode,
+    allow: &[&str],
+    deny: &[&str],
+    max_turns: u32,
+    workspace_mount: std::path::PathBuf,
+) -> QueryLoop {
     let skills = the_loop_harness::SkillsIndex::load(workspace_mount.join("skills")).unwrap();
     let registry = Arc::new(the_loop_harness::ToolRegistry::builtin(Arc::new(skills)));
     let limits = default_limits();
-    let agent = subagent_agent("judge", 10_000, 4096);
+    let agent = subagent_agent(agent_type, 10_000, 4096);
     let artifacts: Arc<dyn the_loop_harness::ArtifactStore> = Arc::new(
         the_loop_harness::FsArtifactStore::new(workspace_mount.join("artifacts")),
     );
@@ -83,6 +93,24 @@ fn judge_loop(workspace_mount: std::path::PathBuf) -> QueryLoop {
         artifacts,
     );
     subagent_loop(
+        agent_type,
+        workspace,
+        allow,
+        deny,
+        max_turns,
+        2000,
+        registry,
+        context,
+        agent,
+        limits,
+        workspace_mount.join("artifacts").join("ws"),
+    )
+}
+
+/// The judge's read-only loop (hard rule 7): read_file/grep/glob_search/
+/// git_diff only, `shared_read_only` workspace, 8 turns.
+fn judge_loop(workspace_mount: std::path::PathBuf) -> QueryLoop {
+    worker_loop(
         "judge",
         WorkspaceMode::SharedReadOnly,
         &["read_file", "grep", "glob_search", "git_diff"],
@@ -95,13 +123,47 @@ fn judge_loop(workspace_mount: std::path::PathBuf) -> QueryLoop {
             "spawn_subagent",
         ],
         8,
-        2000,
-        registry,
-        context,
-        agent,
-        limits,
-        workspace_mount.join("artifacts").join("ws"),
+        workspace_mount,
     )
+}
+
+/// The two worker step loops (mirroring `test_agents()`): `explore` is
+/// read-only, `implement` writes — the orchestrated plans dispatch steps to
+/// these agent types.
+fn worker_loops(workspace_mount: std::path::PathBuf) -> Vec<(String, QueryLoop)> {
+    vec![
+        (
+            "explore".to_string(),
+            worker_loop(
+                "explore",
+                WorkspaceMode::SharedReadOnly,
+                &["read_file", "glob_search", "grep", "load_skill"],
+                &["write_file", "edit_file", "shell", "spawn_subagent"],
+                20,
+                workspace_mount.clone(),
+            ),
+        ),
+        (
+            "implement".to_string(),
+            worker_loop(
+                "implement",
+                WorkspaceMode::Shared,
+                &[
+                    "read_file",
+                    "edit_file",
+                    "write_file",
+                    "glob_search",
+                    "grep",
+                    "shell",
+                    "write_todos",
+                    "load_skill",
+                ],
+                &["spawn_subagent"],
+                40,
+                workspace_mount,
+            ),
+        ),
+    ]
 }
 
 /// A scripted planner response: a TaskPlan JSON (single `implement` step,
@@ -188,6 +250,8 @@ async fn orchestrated_app(
 ) {
     let tmp = tempfile::tempdir().unwrap();
     let judge = judge_loop(tmp.path().to_path_buf());
+    let mut subagents = worker_loops(tmp.path().to_path_buf());
+    subagents.push(("judge".to_string(), judge));
     let (app, llm, _backend, tmp) = build_spawning_app(
         script,
         default_limits(),
@@ -197,7 +261,7 @@ async fn orchestrated_app(
         10_000,
         4096,
         test_agents(),
-        vec![("judge".to_string(), judge)],
+        subagents,
     )
     .await;
     app.test_seed_prompt("planner", "TEST PLANNER PROMPT");
@@ -361,11 +425,15 @@ async fn orchestrated_end_to_end() {
     let s2 = content.find("implement-fixed-bug").expect("step 2 report");
     assert!(s1 < s2, "reports must be ordered by the plan");
     assert!(content.contains("the bug is fixed"), "rubric in evidence");
-    // Usage: the worker reports were folded into the session budget (each
-    // mock response = 3 in / 2 out; planner 1 + workers 2 + synthesis 1 +
-    // judge 1 = 5 calls → 15 in / 10 out).
-    assert_eq!(s.usage.input_tokens, 15, "usage folds worker draws");
-    assert_eq!(s.usage.output_tokens, 10);
+    // Usage: the worker reports AND the synthesis are folded into the session
+    // budget (each mock response = 3 in / 2 out). The planner and judge run
+    // as separate services (their own roles/budgets), so they are NOT folded:
+    // 2 workers + 1 synthesis = 3 session draws → 9 in / 6 out.
+    assert_eq!(
+        s.usage.input_tokens, 9,
+        "usage folds worker + synthesis draws"
+    );
+    assert_eq!(s.usage.output_tokens, 6);
 }
 
 /// `judge_revise_loops_max_3` (phase-05 test table): three Revise verdicts

@@ -24,8 +24,9 @@ use the_loop_harness::AgentRuntime;
 use the_loop_llm::ModelRequest;
 use the_loop_sandbox::{ExecSpec, SandboxHandle};
 use the_loop_types::{
-    Budget, CheckResult, JudgeRequest, JudgeVerdict, Message, PlanRequest, SandboxHandleWire,
-    SubagentHandoff, SubagentReport, TaskPlan, TaskStatus, execution_order,
+    Budget, CheckResult, JudgeRequest, JudgeVerdict, Message, ModelResponse, PlanRequest,
+    SandboxHandleWire, SubagentHandoff, SubagentReport, TaskPlan, TaskStatus, Usage,
+    execution_order,
 };
 
 use crate::app::AppState;
@@ -125,7 +126,8 @@ pub async fn run_orchestrated(
         }
 
         // 3. Synthesis (journaled LLM step).
-        let synthesis = synthesize(ctx, app, &goal, &results).await?;
+        let (synthesis, synthesis_usage) = synthesize(ctx, app, &goal, &results).await?;
+        st.usage.add(&synthesis_usage); // the synthesis draws from the session budget
 
         // 4. Deterministic checks — cheap and objective FIRST (phase-05
         // plan verification order). Pass/fail is not up to an LLM.
@@ -205,13 +207,15 @@ fn ordinal_suffix(n: u32) -> &'static str {
 }
 
 /// One journaled synthesis LLM call (phase-05 plan §Session flow): condense
-/// the ordered step reports into a final summary for the Judge.
+/// the ordered step reports into a final summary for the Judge. Returns the
+/// summary AND its token usage so the session folds the draw (the synthesis
+/// is a journaled `ctx.run` on the session's own invocation — hard rule 3).
 async fn synthesize(
     ctx: &ObjectContext<'_>,
     app: &Arc<AppState>,
     goal: &str,
     results: &BTreeMap<String, SubagentReport>,
-) -> Result<String, HandlerError> {
+) -> Result<(String, Usage), HandlerError> {
     let (model_id, provider_id, _, max_output) =
         resolve_role_model(app, "summarizer", None).await?;
     let provider = app
@@ -235,7 +239,7 @@ async fn synthesize(
     .with_max_output_tokens(max_output);
 
     let retry = app.llm_retry.clone();
-    let text: Json<String> = ctx
+    let resp: Json<ModelResponse> = ctx
         .run(move || {
             let provider = provider.clone();
             let request = request.clone();
@@ -243,14 +247,18 @@ async fn synthesize(
                 provider
                     .complete(request, None)
                     .await
-                    .map(|resp| Json(resp.message.text().map(str::to_string).unwrap_or_default()))
+                    .map(Json)
                     .map_err(llm_to_handler)
             }
         })
         .name("llm.synthesis")
         .retry_policy(retry)
         .await?;
-    Ok(text.into_inner())
+    let resp = resp.into_inner();
+    Ok((
+        resp.message.text().map(str::to_string).unwrap_or_default(),
+        resp.usage,
+    ))
 }
 
 /// Run every `plan.checks` command in the session sandbox — each a named

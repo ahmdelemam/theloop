@@ -10,7 +10,6 @@
 use std::sync::Arc;
 
 use restate_sdk::prelude::*;
-use the_loop_harness::HarnessError;
 use the_loop_llm::structured::complete_structured;
 use the_loop_llm::{ModelCaps, ModelRequest};
 use the_loop_types::{Message, PlanRequest, TaskPlan, validate_plan};
