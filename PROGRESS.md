@@ -14,8 +14,8 @@ Phase PRs each carry a "Parent verification" section documenting what was re-che
 | 4 | [#4](https://github.com/ahmdelemam/theloop/pull/4) | Phase 2 harness core | ✅ merged | 66 | spec §14 conformance (13/14), docker sandbox integration |
 | 5 | [#5](https://github.com/ahmdelemam/theloop/pull/5) | Phase 3 Restate session | ✅ merged | 94 | crash recovery, segmentation, live E2E `pong` |
 | 6 | [#6](https://github.com/ahmdelemam/theloop/pull/6) | Phase 4 subagents | ✅ merged | 115 | live 7-turn explore run through real gateway |
-| 7 | [#7](https://github.com/ahmdelemam/theloop/pull/7) | Phase 5 planner+judge | 🚀 open | 7 (planning) + 17 (types) | 7/7 planning ×2 fresh servers; clippy/fmt clean |
-| 8 | — | Phase 6 parallel DAG | ⏳ | — | — |
+| 7 | [#7](https://github.com/ahmdelemam/theloop/pull/7) | Phase 5 planner+judge | ✅ merged | 122 | parent gate green; root cause of recovered-work hang documented (fixture seeding + usage folding) |
+| 8 | — | Phase 6 parallel DAG | 🔄 in progress | — | — |
 | 9 | — | Phase 7 MCP | ⏳ | — | — |
 | 10 | — | Phase 8 production | ⏳ | — | — |
 | 11 | — | Phase 9 HITL | ⏳ | — | — |
