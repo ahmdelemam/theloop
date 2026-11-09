@@ -31,6 +31,11 @@ pub fn harness_to_handler(e: HarnessError) -> HandlerError {
         | HarnessError::UnexpectedStop(_)
         | HarnessError::Serde(_)
         | HarnessError::Json(_) => TerminalError::new(e.to_string()).into(),
+        // Cancellation (409 from the SDK) mirrors it: a terminal error the
+        // server records as cancelled, never retried.
+        HarnessError::Cancelled => {
+            restate_sdk::prelude::TerminalError::new_with_code(409, "cancelled").into()
+        }
         _ => HandlerError::from(e),
     }
 }

@@ -99,3 +99,62 @@ async fn live_gateway_tool_call_roundtrip() {
         other => panic!("expected ToolUse, got {other:?}"),
     }
 }
+
+#[tokio::test]
+#[ignore = "requires COMMANDCODE_API_KEY — live gateway"]
+async fn live_gateway_multi_turn_tool_result_roundtrip() {
+    let Some(p) = provider() else { return };
+    let tools = vec![ToolSpecWire {
+        name: "calculator".into(),
+        description: "Evaluate an arithmetic expression.".into(),
+        parameters: serde_json::json!({
+            "type": "object",
+            "properties": { "expr": { "type": "string" } },
+            "required": ["expr"]
+        }),
+    }];
+    // Turn 1: tool call. Regression net: the harness message model ships ALL
+    // tool results of a turn as ONE Message; the wire layer must expand it to
+    // one `{role: tool}` object per result — a nested array inside `messages`
+    // makes the gateway 400 with "expected object, received array".
+    let req1 = ModelRequest::new("deepseek/deepseek-v4-flash", "Use the calculator tool.")
+        .with_messages(vec![Message::user("What is 6*7?")])
+        .with_tools(tools.clone())
+        .with_max_output_tokens(512);
+    let r1 = p.complete(req1, None).await.expect("turn 1");
+    assert_eq!(r1.stop_reason, StopReason::ToolUse);
+    let tool_id = match r1.message.tool_uses().next().expect("tool use") {
+        ContentBlock::ToolUse { id, .. } => id.clone(),
+        other => panic!("expected ToolUse, got {other:?}"),
+    };
+    // Turn 2: the tool RESULT message, then the model must answer with text.
+    let mut history = r1.message.content.clone();
+    history.push(ContentBlock::tool_result(&tool_id, "42", false));
+    let req2 = ModelRequest::new("deepseek/deepseek-v4-flash", "Use the calculator tool.")
+        .with_messages(vec![
+            Message::user("What is 6*7?"),
+            Message::assistant(history),
+        ])
+        .with_tools(tools)
+        .with_max_output_tokens(512);
+    let r2 = p
+        .complete(req2, None)
+        .await
+        .expect("turn 2 with tool result");
+    assert_eq!(
+        r2.stop_reason,
+        StopReason::EndTurn,
+        "model must finish after the tool result"
+    );
+    let text = r2
+        .message
+        .content
+        .iter()
+        .filter_map(|b| match b {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("");
+    assert!(text.contains("42"), "unexpected final answer: {text}");
+}

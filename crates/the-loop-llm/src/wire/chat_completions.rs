@@ -21,7 +21,7 @@ pub fn build_body(req: &ModelRequest, provider_id: &str) -> Value {
         messages.push(json!({ "role": "system", "content": req.system }));
     }
     for msg in &req.messages {
-        messages.push(message_to_wire(msg, provider_id));
+        messages.extend(message_to_wire(msg, provider_id));
     }
     body["messages"] = Value::Array(messages);
 
@@ -90,11 +90,19 @@ pub fn build_body(req: &ModelRequest, provider_id: &str) -> Value {
 /// One canonical message → wire form. `Reasoning` blocks are stripped when
 /// their provider differs from the request's provider, and unsupported by
 /// chat completions anyway (spec §2 mapping table).
-fn message_to_wire(msg: &Message, provider_id: &str) -> Value {
+/// One canonical message → wire messages. Usually a single object; a
+/// `role: tool` message with N results expands to N `{role: tool}` objects
+/// (OpenAI shape requires one per call — a nested array inside `messages`
+/// is rejected by the gateway as "expected object, received array").
+fn message_to_wire(msg: &Message, provider_id: &str) -> Vec<Value> {
     match msg.role {
-        Role::System => json!({ "role": "system", "content": text_join(msg) }),
+        Role::System => vec![json!({ "role": "system", "content": text_join(msg) })],
         Role::User => {
-            // Mixed text/image content becomes a parts array; plain text stays a string.
+            // Mixed text/image content becomes a parts array; pure text —
+            // including multi-block text (tail reminders are appended as a
+            // second block) — is joined into ONE string. Some backends
+            // (deepseek-v4-flash) reject `content` arrays outright with
+            // "expected object, received array".
             let text_parts: Vec<Value> = msg
                 .content
                 .iter()
@@ -117,18 +125,17 @@ fn message_to_wire(msg: &Message, provider_id: &str) -> Value {
                     _ => None,
                 })
                 .collect();
-            if text_parts.len() + image_parts.len() == 1 && image_parts.is_empty() {
-                let text = text_parts[0]["text"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_string();
-                json!({ "role": "user", "content": text })
-            } else if text_parts.is_empty() && image_parts.is_empty() {
-                json!({ "role": "user", "content": "" })
+            if image_parts.is_empty() {
+                let joined: String = text_parts
+                    .iter()
+                    .filter_map(|p| p["text"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                vec![json!({ "role": "user", "content": joined })]
             } else {
                 let mut parts = text_parts;
                 parts.extend(image_parts);
-                json!({ "role": "user", "content": parts })
+                vec![json!({ "role": "user", "content": parts })]
             }
         }
         Role::Assistant => {
@@ -154,9 +161,11 @@ fn message_to_wire(msg: &Message, provider_id: &str) -> Value {
                 })
                 .collect();
             if !tool_calls.is_empty() {
-                json!({ "role": "assistant", "content": text.join(""), "tool_calls": tool_calls })
+                vec![
+                    json!({ "role": "assistant", "content": text.join(""), "tool_calls": tool_calls }),
+                ]
             } else {
-                json!({ "role": "assistant", "content": text.join("") })
+                vec![json!({ "role": "assistant", "content": text.join("") })]
             }
         }
         // `role: tool` messages (spec: tool results arrive as `role: tool`,
@@ -186,7 +195,7 @@ fn message_to_wire(msg: &Message, provider_id: &str) -> Value {
                     calls.push(obj);
                 }
             }
-            Value::Array(calls)
+            calls
         }
     }
 }
@@ -385,14 +394,20 @@ mod tests {
     }
 
     #[test]
-    fn tool_result_wire_role_tool() {
-        let msg = Message::tool_results(vec![ContentBlock::tool_result("call_9", "out", false)]);
+    fn tool_result_wire_expands_to_one_object_per_result() {
+        let msg = Message::tool_results(vec![
+            ContentBlock::tool_result("call_9", "out", false),
+            ContentBlock::tool_result("call_10", "err", true),
+        ]);
         let wire = message_to_wire(&msg, "commandcode");
-        let arr = wire.as_array().unwrap();
-        assert_eq!(arr.len(), 1);
-        assert_eq!(arr[0]["role"], "tool");
-        assert_eq!(arr[0]["tool_call_id"], "call_9");
-        assert_eq!(arr[0]["content"], "out");
+        // One OBJECT per tool result — never a nested array inside messages.
+        assert_eq!(wire.len(), 2);
+        assert_eq!(wire[0]["role"], "tool");
+        assert_eq!(wire[0]["tool_call_id"], "call_9");
+        assert_eq!(wire[0]["content"], "out");
+        assert_eq!(wire[1]["role"], "tool");
+        assert_eq!(wire[1]["tool_call_id"], "call_10");
+        assert_eq!(wire[1]["content"], "ERROR: err");
     }
 
     #[test]
@@ -403,6 +418,23 @@ mod tests {
             opaque: json!({"x": 1}),
         }]);
         let wire = message_to_wire(&msg, "commandcode");
-        assert_eq!(wire["content"], "");
+        assert_eq!(wire[0]["content"], "");
+    }
+
+    #[test]
+    fn multi_block_text_user_message_joins_to_string() {
+        // Tail reminders arrive as a second text block; some backends
+        // (deepseek-v4-flash) reject content arrays — pure text must go out
+        // as ONE string.
+        let msg = Message::user_with_blocks(vec![
+            ContentBlock::text("the task"),
+            ContentBlock::text("<system-reminder>scratchpad excerpt</system-reminder>"),
+        ]);
+        let wire = message_to_wire(&msg, "commandcode");
+        let content = wire[0]["content"]
+            .as_str()
+            .expect("content must be a string");
+        assert!(content.contains("the task"));
+        assert!(content.contains("<system-reminder>"));
     }
 }

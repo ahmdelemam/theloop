@@ -2,13 +2,12 @@
 //! `config/harness.yaml`, `config/sandbox.yaml`, `config/agents.yaml`,
 //! `config/prompts/{agent}.md`, AGENTS.md, and the skills index.
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
 use the_loop_llm::{ModelCaps, ModelRegistry, PricePerMtok};
 use the_loop_sandbox::{SandboxConfig, SandboxNetwork};
 
+use crate::agents::{AgentsYaml, ToolsEntry};
 use crate::error::HarnessError;
 use crate::limits::Limits;
 use crate::tools::skills::SkillsIndex;
@@ -19,23 +18,6 @@ pub struct HarnessConfig {
     pub limits: Limits,
     pub sandbox: SandboxConfig,
     pub agents: AgentsYaml,
-}
-
-#[derive(Debug, Clone, Default, Deserialize)]
-pub struct AgentsYaml {
-    pub agents: BTreeMap<String, AgentProfileYaml>,
-}
-
-/// One entry of `config/agents.yaml` (spec §12: agents reference aliases,
-/// never raw model ids).
-#[derive(Debug, Clone, Deserialize)]
-pub struct AgentProfileYaml {
-    /// Model alias from `config/models.yaml`.
-    pub model: String,
-    pub system_prompt_file: String,
-    /// Tool allowlist; absent = all builtin tools.
-    #[serde(default)]
-    pub tools: Option<Vec<String>>,
 }
 
 /// Resolved agent profile: system prompt assembled once per session,
@@ -112,17 +94,31 @@ impl HarnessConfig {
             .agents
             .get(agent_name)
             .ok_or_else(|| HarnessError::Config(format!("unknown agent `{agent_name}`")))?;
+        let model = yaml.model.as_deref().ok_or_else(|| {
+            HarnessError::Config(format!("agent `{agent_name}`: missing `model` alias"))
+        })?;
+        let system_prompt_file = yaml.system_prompt_file.as_deref().ok_or_else(|| {
+            HarnessError::Config(format!(
+                "agent `{agent_name}`: missing `system_prompt_file`"
+            ))
+        })?;
         let entry = registry
-            .resolve(&yaml.model)
+            .resolve(model)
             .map_err(|e| HarnessError::Config(format!("agent {agent_name}: {e}")))?;
 
-        let base_prompt = std::fs::read_to_string(repo_root.join(&yaml.system_prompt_file))
-            .map_err(|e| HarnessError::Config(format!("read {}: {e}", yaml.system_prompt_file)))?;
+        let base_prompt = std::fs::read_to_string(repo_root.join(system_prompt_file))
+            .map_err(|e| HarnessError::Config(format!("read {system_prompt_file}: {e}")))?;
         let system_prompt = assemble_system_prompt(repo_root, &base_prompt, skills)?;
+
+        // A legacy `tools: [...]` list is an allowlist for the wire schema.
+        let tools = match &yaml.tools {
+            ToolsEntry::List(list) => Some(list.clone()),
+            _ => None,
+        };
 
         Ok(AgentProfile {
             name: agent_name.to_string(),
-            model_alias: yaml.model.clone(),
+            model_alias: model.to_string(),
             model_id: entry.id.clone(),
             model_provider: entry.provider.clone(),
             caps: entry.supports.clone(),
@@ -130,7 +126,7 @@ impl HarnessConfig {
             max_output_tokens: entry.max_output_tokens,
             price: entry.price_per_mtok,
             system_prompt,
-            tools: yaml.tools.clone(),
+            tools,
         })
     }
 
@@ -192,6 +188,11 @@ fn merge_limits(default: &Limits, loaded: &Limits) -> Limits {
             default.doom_loop_stop
         } else {
             loaded.doom_loop_stop
+        },
+        max_spawn_depth: if loaded.max_spawn_depth == 0 {
+            default.max_spawn_depth
+        } else {
+            loaded.max_spawn_depth
         },
     }
 }

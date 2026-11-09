@@ -13,7 +13,8 @@ use std::time::Duration;
 
 use restate_sdk::prelude::RunRetryPolicy;
 use the_loop_harness::{
-    AgentProfile, ArtifactStore, ContextPipeline, FsArtifactStore, HarnessConfig, Limits, QueryLoop,
+    AgentConfig, AgentProfile, ArtifactStore, ContextPipeline, FsArtifactStore, HarnessConfig,
+    Limits, QueryLoop, ToolRegistry,
 };
 use the_loop_llm::{LlmConfig, LlmProvider, ModelRegistry};
 use the_loop_sandbox::{SandboxBackend, SandboxConfig, SandboxNetwork, build_sandbox_backend};
@@ -68,6 +69,12 @@ pub struct AppState {
     /// Per-agent loops, keyed `"{agent}|{alias_override}|{max_turns_override}"`
     /// (ordered map — deterministic). Built lazily from the repo config.
     pub loops: Mutex<BTreeMap<String, Arc<QueryLoop>>>,
+    /// Spawnable agent definitions from `config/agents.yaml`, validated at
+    /// startup (phase-04 plan §agents.yaml loader).
+    pub agents: Mutex<AgentConfig>,
+    /// Subagent loops keyed by agent type — registry filtered by the agent's
+    /// allow/deny lists, policy from the definition (phase-04 plan §Worker).
+    pub subagent_loops: Mutex<BTreeMap<String, Arc<QueryLoop>>>,
     pub llm_retry: RunRetryPolicy,
     pub tool_retry: RunRetryPolicy,
     pub sandbox_retry: RunRetryPolicy,
@@ -115,6 +122,15 @@ impl AppState {
         let registry = ModelRegistry::from_file(repo_root.join("config/models.yaml"))
             .map_err(|e| e.to_string())?;
         let harness = HarnessConfig::load(repo_root).map_err(|e| e.to_string())?;
+        // Spawnable agent definitions, validated against the builtin tool
+        // names NOW (fail fast on YAML tool-name typos — phase-04 plan).
+        let agents = AgentConfig::from_yaml_entries(&harness.agents).map_err(|e| e.to_string())?;
+        {
+            let skills = the_loop_harness::SkillsIndex::load(repo_root.join("config/skills"))
+                .map_err(|e| e.to_string())?;
+            let builtin = ToolRegistry::builtin(std::sync::Arc::new(skills));
+            agents.validate(&builtin).map_err(|e| e.to_string())?;
+        }
         let artifacts: Arc<dyn ArtifactStore> =
             Arc::new(FsArtifactStore::new(repo_root.join("artifacts")));
 
@@ -126,6 +142,8 @@ impl AppState {
             artifacts,
             limits: harness.limits.clone(),
             loops: Mutex::new(BTreeMap::new()),
+            agents: Mutex::new(agents),
+            subagent_loops: Mutex::new(BTreeMap::new()),
             llm_retry: llm_retry_policy(),
             tool_retry: tool_retry_policy(),
             sandbox_retry: sandbox_retry_policy(),
@@ -166,12 +184,28 @@ impl AppState {
             artifacts,
             limits,
             loops: Mutex::new(loops),
+            agents: Mutex::new(AgentConfig::default()),
+            subagent_loops: Mutex::new(BTreeMap::new()),
             llm_retry: llm_retry_policy(),
             tool_retry: tool_retry_policy(),
             sandbox_retry: sandbox_retry_policy(),
             invocation_counter: std::sync::atomic::AtomicU64::new(0),
             invocations: std::sync::Mutex::new(std::collections::BTreeSet::new()),
         })
+    }
+
+    /// Test hook: replace the spawnable agent definitions (phase-04 tests
+    /// seed custom agents without touching `config/agents.yaml`).
+    pub fn test_set_agents(&self, agents: AgentConfig) {
+        *self.agents.lock().expect("agents lock poisoned") = agents;
+    }
+
+    /// Test hook: seed a subagent loop keyed by agent type.
+    pub fn seed_subagent(&self, agent_type: impl Into<String>, loop_: QueryLoop) {
+        self.subagent_loops
+            .lock()
+            .expect("subagent loops lock poisoned")
+            .insert(agent_type.into(), Arc::new(loop_));
     }
 
     /// Record a handler invocation (replay-proof: distinct invocation ids).
@@ -238,6 +272,34 @@ impl AppState {
             .lock()
             .expect("loops lock poisoned")
             .insert(key, arc.clone());
+        Ok(arc)
+    }
+
+    /// Build (or fetch the cached) subagent loop for `agent_type`
+    /// (phase-04 plan §Worker): registry filtered by the agent's allow/deny
+    /// lists, policy from the definition, `max_turns` from the YAML. The
+    /// per-invocation policy intersection and budget caps are applied in the
+    /// Worker handler on top of this base.
+    pub async fn subagent_loop(&self, agent_type: &str) -> Result<Arc<QueryLoop>, String> {
+        if let Some(l) = self
+            .subagent_loops
+            .lock()
+            .expect("subagent loops lock poisoned")
+            .get(agent_type)
+        {
+            return Ok(l.clone());
+        }
+        let loop_ = QueryLoop::from_config_for_subagent(
+            &self.repo_root,
+            agent_type,
+            self.artifacts.clone(),
+        )
+        .map_err(|e| e.to_string())?;
+        let arc = Arc::new(loop_);
+        self.subagent_loops
+            .lock()
+            .expect("subagent loops lock poisoned")
+            .insert(agent_type.to_string(), arc.clone());
         Ok(arc)
     }
 }

@@ -1,5 +1,46 @@
-# Agent definitions. Subagents added in Phase 4.
+# Agent definitions.
+#
+# Loop profiles (no `description`) run sessions directly; entries WITH a
+# `description` are spawnable subagents (phase-04 plan §agents.yaml).
+#
+# - `tools.allow` is the child's explicit allowlist (never "all tools").
+# - `tools.deny` wins over allow; every subagent denies `spawn_subagent`
+#   (v1 recursion policy: only the main session agent may spawn).
+# - `workspace`: shared_read_only | shared (isolated lands in Phase 6).
 agents:
   main:
     model: main             # alias from config/models.yaml
     system_prompt_file: config/prompts/main.md
+
+  explore:
+    description: "Read-only codebase exploration — find files, trace call paths, summarize code"
+    model: fast
+    system_prompt_file: config/prompts/explore.md
+    workspace: shared_read_only
+    tools:
+      allow: [read_file, glob_search, grep, load_skill]
+      deny: [write_file, edit_file, shell, spawn_subagent]
+    max_turns: 20
+    report_max_tokens: 2000
+
+  implement:
+    description: "Write and edit code in the session workspace (sequential)"
+    model: fast
+    system_prompt_file: config/prompts/implement.md
+    workspace: shared
+    tools:
+      allow: [read_file, edit_file, write_file, glob_search, grep, shell, write_todos, load_skill]
+      deny: [spawn_subagent]
+    max_turns: 40
+    report_max_tokens: 2000
+
+  general:
+    description: "General-purpose worker for bounded subtasks"
+    model: fast
+    system_prompt_file: config/prompts/implement.md
+    workspace: shared
+    tools:
+      allow: [read_file, edit_file, write_file, glob_search, grep, shell, write_todos, load_skill]
+      deny: [spawn_subagent]
+    max_turns: 30
+    report_max_tokens: 2000

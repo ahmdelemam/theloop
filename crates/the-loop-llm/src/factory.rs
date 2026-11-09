@@ -49,12 +49,19 @@ mod tests {
 
     #[test]
     fn factory_resolves_commandcode_config() {
-        // Env unset → error must point at the missing key, proving the
-        // factory reached the adapter constructor.
-        let cfg = LlmConfig::default();
+        // Env key intentionally pointing at a variable that is never set, so
+        // the test does not depend on the ambient environment (a dev shell
+        // may legitimately export COMMANDCODE_API_KEY).
+        let cfg = LlmConfig {
+            commandcode: Some(crate::config::CommandCodeConfig {
+                api_url_env: Some("COMMANDCODE_API_URL".into()),
+                api_key_env: Some("THE_LOOP_TEST_UNSET_KEY_4f8a".into()),
+            }),
+            ..Default::default()
+        };
         let err = build_provider(&cfg).unwrap_err();
         assert!(
-            err.message.contains("COMMANDCODE_API_KEY"),
+            err.message.contains("THE_LOOP_TEST_UNSET_KEY_4f8a"),
             "{}",
             err.message
         );

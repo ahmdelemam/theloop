@@ -18,6 +18,9 @@ pub struct Limits {
     pub max_stop_hook_retries: u32,
     pub doom_loop_warn: u32,
     pub doom_loop_stop: u32,
+    /// Subagent spawn depth cap (phase-04 plan §recursion policy): v1 = 1 —
+    /// only the main session agent may spawn.
+    pub max_spawn_depth: u32,
 }
 
 impl Default for Limits {
@@ -32,6 +35,7 @@ impl Default for Limits {
             max_stop_hook_retries: 3,
             doom_loop_warn: 3,
             doom_loop_stop: 5,
+            max_spawn_depth: 1,
         }
     }
 }

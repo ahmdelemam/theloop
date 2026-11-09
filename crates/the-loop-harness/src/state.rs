@@ -203,6 +203,10 @@ pub struct LoopState {
     /// Resolved model alias this session runs with (override or agent
     /// default); persisted so resume rebuilds the same loop.
     pub model_alias: Option<String>,
+    /// Subagent spawn depth (phase-04 plan §recursion policy): 0 for session
+    /// agents, parent depth + 1 for children. `spawn_subagent` is denied when
+    /// `depth >= max_spawn_depth`.
+    pub depth: u32,
 }
 
 impl LoopState {
@@ -232,7 +236,21 @@ impl LoopState {
             final_answer: None,
             error: None,
             model_alias: None,
+            depth: 0,
         }
+    }
+
+    /// Fresh state for a subagent invocation (phase-04 plan §execute): the
+    /// session id IS the subagent id (one run per invocation — the `Worker`
+    /// holds no K/V state), the depth comes from the handoff.
+    pub fn new_subagent(
+        handoff: &the_loop_types::SubagentHandoff,
+        agent_id: impl Into<String>,
+        now: DateTime<Utc>,
+    ) -> Self {
+        let mut st = Self::new(&handoff.subagent_id, agent_id, now);
+        st.depth = handoff.depth;
+        st
     }
 
     /// Append a message, recording its turn (used by stage-2 clearing).

@@ -362,9 +362,16 @@ fn summarize(st: &LoopState, cost_usd: f64, invocation_id: String) -> TurnSummar
     }
 }
 
-/// Bootstrap an HTTP server for the Session object on `addr` (CLI `serve`).
+/// Bootstrap an HTTP server for the Session object AND the Worker service on
+/// `addr` (CLI `serve`). One endpoint, one deployment — Restate discovers
+/// both services from it.
 pub async fn serve(app: Arc<AppState>, addr: SocketAddr) {
-    HttpServer::new(Endpoint::builder().bind(Session(app)).build())
-        .listen_and_serve(addr)
-        .await;
+    HttpServer::new(
+        Endpoint::builder()
+            .bind(Session(app.clone()))
+            .bind(crate::worker::Worker(app))
+            .build(),
+    )
+    .listen_and_serve(addr)
+    .await;
 }

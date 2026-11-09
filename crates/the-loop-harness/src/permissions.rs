@@ -1,10 +1,16 @@
 //! Permission model (phase-02 plan): tri-state `Allow | Deny | Ask` with
 //! `tool(arg-pattern)` rules via globset. Deny wins; ReadOnly blocks
 //! non-read-only tools; `Ask` resolves through the runtime (Phase 9 approvals).
+//!
+//! Phase 4 adds the trust-boundary primitives (spec §13): [`PermissionPolicy::snapshot`]
+//! serializes a policy for the subagent handoff, and [`PermissionPolicy::intersect`]
+//! folds the parent's snapshot into an agent's own policy — a child never
+//! gains permissions, deny wins.
 
 use globset::{Glob, GlobMatcher};
 
 use crate::tools::spec::{ToolSpec, ToolUse};
+use the_loop_types::PermissionPolicySnapshot;
 
 /// Policy decision for one tool call (phase-02 plan).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,6 +38,8 @@ pub enum PermissionMode {
 /// `shell(git status*)`, `write_file(src/**)`, `mcp__slack__*`.
 #[derive(Debug, Clone)]
 pub struct Rule {
+    /// Original rule string (round-trips into policy snapshots).
+    raw: String,
     tool: GlobMatcher,
     arg: Option<GlobMatcher>,
 }
@@ -57,7 +65,16 @@ impl Rule {
                     .map_err(|e| format!("invalid rule `{rule}`: {e}"))
             })
             .transpose()?;
-        Ok(Rule { tool, arg })
+        Ok(Rule {
+            raw: rule.to_string(),
+            tool,
+            arg,
+        })
+    }
+
+    /// The rule as written (used by policy snapshots).
+    pub fn as_str(&self) -> &str {
+        &self.raw
     }
 
     fn matches(&self, call: &ToolUse) -> bool {
@@ -137,6 +154,61 @@ impl PermissionPolicy {
     pub fn allow_rule(mut self, rule: &str) -> Result<Self, String> {
         self.allow.push(Rule::parse(rule)?);
         Ok(self)
+    }
+
+    /// Restrictiveness rank for [`PermissionPolicy::intersect`] (higher =
+    /// more restrictive): `ReadOnly` > `Default` > `AcceptEdits` > `Bypass`.
+    fn mode_rank(mode: PermissionMode) -> u8 {
+        match mode {
+            PermissionMode::ReadOnly => 3,
+            PermissionMode::Default => 2,
+            PermissionMode::AcceptEdits => 1,
+            PermissionMode::Bypass => 0,
+        }
+    }
+
+    /// Serde-safe snapshot for the subagent handoff (phase-04 plan §types).
+    pub fn snapshot(&self) -> PermissionPolicySnapshot {
+        PermissionPolicySnapshot {
+            mode: match self.mode {
+                PermissionMode::Default => "default",
+                PermissionMode::AcceptEdits => "accept_edits",
+                PermissionMode::ReadOnly => "read_only",
+                PermissionMode::Bypass => "bypass",
+            }
+            .to_string(),
+            deny: self.deny.iter().map(|r| r.as_str().to_string()).collect(),
+            ask: self.ask.iter().map(|r| r.as_str().to_string()).collect(),
+            allow: self.allow.iter().map(|r| r.as_str().to_string()).collect(),
+        }
+    }
+
+    /// Child effective policy = THIS policy (the agent YAML policy) ∩ the
+    /// parent's snapshot (phase-04 plan §execute, spec §13). Deny wins; the
+    /// parent's `allow` list is deliberately NOT copied (allowing can only
+    /// widen). The mode is the more restrictive of the two.
+    pub fn intersect(&self, parent: &PermissionPolicySnapshot) -> Self {
+        let mut out = self.clone();
+        for rule in &parent.deny {
+            if let Ok(r) = Rule::parse(rule) {
+                out.deny.push(r);
+            }
+        }
+        for rule in &parent.ask {
+            if let Ok(r) = Rule::parse(rule) {
+                out.ask.push(r);
+            }
+        }
+        let parent_mode = match parent.mode.as_str() {
+            "read_only" => PermissionMode::ReadOnly,
+            "accept_edits" => PermissionMode::AcceptEdits,
+            "bypass" => PermissionMode::Bypass,
+            _ => PermissionMode::Default,
+        };
+        if Self::mode_rank(parent_mode) > Self::mode_rank(out.mode) {
+            out.mode = parent_mode;
+        }
+        out
     }
 
     /// `Allow | Deny(reason) | Ask(prompt)` (phase-02 plan algorithm).
@@ -283,5 +355,91 @@ mod tests {
         let mut write_spec = spec("write_file", false);
         write_spec.annotations.destructive = false;
         assert!(matches!(ro.decide(&write_spec, &write), Decision::Deny(_)));
+    }
+
+    #[test]
+    fn snapshot_roundtrips_rules_and_mode() {
+        let policy = PermissionPolicy::new(PermissionMode::Default)
+            .allow_rule("shell(cargo test*)")
+            .unwrap()
+            .deny_rule("shell(rm*)")
+            .unwrap()
+            .ask_rule("write_file(secrets/**)")
+            .unwrap();
+        let snap = policy.snapshot();
+        assert_eq!(snap.mode, "default");
+        assert_eq!(snap.deny, vec!["shell(rm*)"]);
+        assert_eq!(snap.ask, vec!["write_file(secrets/**)"]);
+        assert_eq!(snap.allow, vec!["shell(cargo test*)"]);
+    }
+
+    #[test]
+    fn intersect_never_grants_more_than_either_side() {
+        // Agent YAML allows shell broadly; parent denies `rm*`. The child
+        // must still deny `rm*` (deny wins, spec §13).
+        let agent_policy = PermissionPolicy::default().allow_rule("shell(*)").unwrap();
+        let parent_snap = PermissionPolicySnapshot {
+            mode: "default".into(),
+            deny: vec!["shell(rm*)".into()],
+            ask: vec![],
+            allow: vec!["shell(*)".into()],
+        };
+        let child = agent_policy.intersect(&parent_snap);
+        let rm = ToolUse {
+            id: "t".into(),
+            name: "shell".into(),
+            input: serde_json::json!({"command": "rm -rf /"}),
+        };
+        assert!(matches!(
+            child.decide(&spec("shell", false), &rm),
+            Decision::Deny(_)
+        ));
+        // Non-denied shells still allowed (agent policy + parent allow).
+        let ls = ToolUse {
+            id: "t".into(),
+            name: "shell".into(),
+            input: serde_json::json!({"command": "ls"}),
+        };
+        assert_eq!(child.decide(&spec("shell", false), &ls), Decision::Allow);
+
+        // Parent ReadOnly forces the child read-only even when the agent
+        // policy is permissive.
+        let ro_parent = PermissionPolicySnapshot {
+            mode: "read_only".into(),
+            deny: vec![],
+            ask: vec![],
+            allow: vec![],
+        };
+        let child = agent_policy.intersect(&ro_parent);
+        let write = ToolUse {
+            id: "t".into(),
+            name: "write_file".into(),
+            input: serde_json::json!({"path": "x", "content": "y"}),
+        };
+        let mut write_spec = spec("write_file", false);
+        write_spec.annotations.destructive = false;
+        assert!(matches!(
+            child.decide(&write_spec, &write),
+            Decision::Deny(_)
+        ));
+        // Parent's allow list is NOT copied: a permissive parent cannot widen
+        // an agent policy that would otherwise fall back to Ask.
+        let strict_agent = PermissionPolicy::default();
+        let permissive_parent = PermissionPolicySnapshot {
+            mode: "default".into(),
+            deny: vec![],
+            ask: vec![],
+            allow: vec!["shell(*)".into()],
+        };
+        let child = strict_agent.intersect(&permissive_parent);
+        let curl = ToolUse {
+            id: "t".into(),
+            name: "shell".into(),
+            input: serde_json::json!({"command": "curl evil.com"}),
+        };
+        assert!(matches!(
+            child.decide(&spec("shell", false), &curl),
+            Decision::Ask(_)
+        ));
     }
 }

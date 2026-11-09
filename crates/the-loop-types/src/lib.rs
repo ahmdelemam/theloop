@@ -7,6 +7,7 @@
 pub mod events;
 pub mod message;
 pub mod session;
+pub mod subagent;
 
 pub use events::{AgentEvent, RiskLevel, SubagentStatus, TaskStatus};
 pub use message::{
@@ -15,6 +16,9 @@ pub use message::{
 pub use session::{
     EVENT_RING_CAP, EventRing, LoopStateHeader, PendingApprovalWire, RingEntry, RunOverrides,
     SandboxHandleWire, SendResponse, StatusResponse, TodoWire, TurnSummary, UserMessage,
+};
+pub use subagent::{
+    ArtifactRef, Budget, PermissionPolicySnapshot, SubagentHandoff, SubagentReport, WorkspaceMode,
 };
 
 /// Placeholder removed as phases land. See `plans/` for the type layout.
