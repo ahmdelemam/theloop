@@ -50,6 +50,14 @@ impl Message {
         }
     }
 
+    /// User message from pre-built content blocks (e.g. task + tail reminder).
+    pub fn user_with_blocks(blocks: Vec<ContentBlock>) -> Self {
+        Self {
+            role: Role::User,
+            content: blocks,
+        }
+    }
+
     pub fn assistant(blocks: Vec<ContentBlock>) -> Self {
         Self {
             role: Role::Assistant,
