@@ -41,7 +41,7 @@ impl ToolRegistry {
         }
     }
 
-    /// The 8 builtin tools (phase-02 plan tool table).
+    /// The builtin tools (phase-02 plan tool table + phase-05 additions).
     pub fn builtin(skills: Arc<SkillsIndex>) -> Self {
         let mut registry = Self::new(skills);
         registry.register(Arc::new(crate::tools::read_file::ReadFileTool::new()));
@@ -49,9 +49,13 @@ impl ToolRegistry {
         registry.register(Arc::new(crate::tools::write_file::WriteFileTool::new()));
         registry.register(Arc::new(crate::tools::glob_search::GlobSearchTool::new()));
         registry.register(Arc::new(crate::tools::grep::GrepTool::new()));
+        registry.register(Arc::new(crate::tools::git_diff::GitDiffTool::new()));
         registry.register(Arc::new(crate::tools::shell::ShellTool::new()));
         registry.register(Arc::new(crate::tools::todos::WriteTodosTool::new()));
         registry.register(Arc::new(crate::tools::skills::LoadSkillTool::new()));
+        registry.register(Arc::new(
+            crate::tools::escalate_to_plan::EscalateToPlanTool::new(),
+        ));
         registry
     }
 
@@ -111,6 +115,7 @@ impl ToolRegistry {
     ) -> Result<(), HarnessError> {
         let mut known = self.names();
         known.push("spawn_subagent".to_string());
+        known.push("escalate_to_plan".to_string());
         for tool in def.allow.iter().chain(def.deny.iter()) {
             if !known.iter().any(|k| k == tool) {
                 return Err(HarnessError::Config(format!(
@@ -378,9 +383,10 @@ impl ToolRegistry {
         finish(rt, result)
     }
 
-    /// Durable tool dispatch (spec §5.1, phase-04 plan §spawn_subagent):
-    /// builds the handoff from the parent's state and delegates to the
-    /// runtime — the ONLY path that may call `rt.spawn_subagent`.
+    /// Durable tool dispatch (spec §5.1, phase-04/05 plans): builds the
+    /// handoff from the parent's state and delegates to the runtime — the
+    /// ONLY path that may call `rt.spawn_subagent` or set the escalation
+    /// flag.
     async fn dispatch_durable<R: AgentRuntime>(
         &self,
         rt: &R,
@@ -393,6 +399,26 @@ impl ToolRegistry {
             "spawn_subagent" => {
                 self.spawn_subagent_dispatch(rt, ctx, permissions, st, call)
                     .await
+            }
+            "escalate_to_plan" => {
+                let Some(st) = st else {
+                    // Durable tools are never read-only → never in a
+                    // parallel group.
+                    return ToolResult::error(
+                        &call.id,
+                        "internal: escalate_to_plan dispatched without loop state",
+                    );
+                };
+                st.orchestrate = true;
+                let reason = call.input["reason"].as_str().unwrap_or("(no reason given)");
+                ToolResult::ok(
+                    &call.id,
+                    format!(
+                        "escalated to plan-driven orchestrated mode (reason: {reason}). \
+                         The session will re-run this goal through Planner → workers → \
+                         deterministic checks → Judge after the current loop settles."
+                    ),
+                )
             }
             other => ToolResult::error(
                 &call.id,

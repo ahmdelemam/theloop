@@ -2,6 +2,8 @@
 //! glob_search, grep, shell, write_todos, load_skill.
 
 pub mod edit_file;
+pub mod escalate_to_plan;
+pub mod git_diff;
 pub mod glob_search;
 pub mod grep;
 pub mod output;

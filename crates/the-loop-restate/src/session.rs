@@ -16,12 +16,13 @@ use restate_sdk::prelude::*;
 use the_loop_harness::{AgentRuntime, LoopState, QueryLoop, RunOutcome};
 use the_loop_sandbox::{SandboxCreateOptions, SandboxHandle};
 use the_loop_types::{
-    AgentEvent, EventRing, LoopStateHeader, Message, RunOverrides, StatusResponse, TaskStatus,
-    TurnSummary, UserMessage,
+    AgentEvent, EventRing, LoopStateHeader, Message, RunOverrides, SessionMode, StatusResponse,
+    TaskStatus, TurnSummary, UserMessage,
 };
 
 use crate::app::AppState;
 use crate::error::harness_to_handler;
+use crate::orchestrate::run_orchestrated;
 use crate::runtime::RestateRuntime;
 use crate::store::load_state;
 
@@ -46,6 +47,7 @@ impl Session {
         let session_id = ctx.key().to_string();
         app.record_invocation(ctx.invocation_id());
 
+        let mode = msg.mode.unwrap_or(SessionMode::Direct);
         let agent_name = msg.agent.clone().unwrap_or_else(|| "main".to_string());
         let overrides: Option<RunOverrides> = msg.overrides.clone();
         // Resolve the loop BEFORE loading state so the header (which records
@@ -116,7 +118,31 @@ impl Session {
             .submit_user(&rt, &mut st, Message::user(msg.text.clone()))
             .await
             .map_err(harness_to_handler)?;
-        drive_and_settle(&ctx, app.clone(), &loop_, &mut st, &rt).await
+
+        if mode == SessionMode::Orchestrated {
+            // Orchestrated from the start (phase-05 plan §mode routing): the
+            // goal goes straight to the Planner — no main-loop drive, no
+            // direct-mode LLM turns.
+            let goal = msg.text.clone();
+            run_orchestrated(&ctx, &app, &mut st, &rt, goal).await?;
+            return settle_terminal(&ctx, app.clone(), &rt, &mut st).await;
+        }
+
+        // Direct mode (the DEFAULT — no Planner call): drive the ONE loop.
+        let outcome = loop_
+            .drive(&rt, &mut st)
+            .await
+            .map_err(harness_to_handler)?;
+        if matches!(outcome, RunOutcome::Done(_)) && st.orchestrate {
+            // The main agent escalated via `escalate_to_plan`: continue with
+            // the orchestrated pipeline for the original goal on the SAME
+            // sandbox (before any terminal teardown).
+            let goal = first_user_goal(&st);
+            run_orchestrated(&ctx, &app, &mut st, &rt, goal).await?;
+            settle_terminal(&ctx, app.clone(), &rt, &mut st).await
+        } else {
+            settle_outcome(&ctx, app.clone(), &loop_, &mut st, &rt, outcome).await
+        }
     }
 
     /// Self-invoked continuation after a segment yield (one-way send).
@@ -266,9 +292,21 @@ async fn destroy_sandbox(
     Ok(())
 }
 
-/// Drive the ONE loop and settle: terminal outcomes bump the turn (fresh
-/// per-turn key), persist status/answer/error, destroy the sandbox and
-/// checkpoint; a segment yield sends the one-way `resume` self-send.
+/// The original user goal of the session (escalation path: the orchestrated
+/// pipeline re-runs the FIRST user message).
+fn first_user_goal(st: &LoopState) -> String {
+    st.messages
+        .iter()
+        .find(|m| m.role == the_loop_types::Role::User)
+        .and_then(|m| m.text())
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// Drive the ONE loop and settle (direct mode): terminal outcomes bump the
+/// turn (fresh per-turn key), persist status/answer/error, destroy the
+/// sandbox and checkpoint; a segment yield sends the one-way `resume`
+/// self-send.
 async fn drive_and_settle(
     ctx: &ObjectContext<'_>,
     app: Arc<AppState>,
@@ -277,6 +315,18 @@ async fn drive_and_settle(
     rt: &RestateRuntime<'_, '_>,
 ) -> Result<Json<TurnSummary>, HandlerError> {
     let outcome = loop_.drive(rt, st).await.map_err(harness_to_handler)?;
+    settle_outcome(ctx, app, loop_, st, rt, outcome).await
+}
+
+/// Settle a finished direct-mode drive (phase-03 semantics).
+async fn settle_outcome(
+    ctx: &ObjectContext<'_>,
+    app: Arc<AppState>,
+    _loop_: &Arc<QueryLoop>,
+    st: &mut LoopState,
+    rt: &RestateRuntime<'_, '_>,
+    outcome: RunOutcome,
+) -> Result<Json<TurnSummary>, HandlerError> {
     match outcome {
         RunOutcome::Yielded => {
             // Already checkpointed by `drive`; continue in a NEW invocation
@@ -297,7 +347,7 @@ async fn drive_and_settle(
             // Checkpoint first (records the sandbox handle in the header),
             // then destroy — replay-safe order, journaled steps.
             rt.checkpoint(st).await.map_err(harness_to_handler)?;
-            destroy_sandbox(ctx, app.clone(), rt).await?;
+            destroy_sandbox(ctx, app, rt).await?;
             Ok(Json(summarize(
                 st,
                 cost_of(rt, st),
@@ -308,7 +358,7 @@ async fn drive_and_settle(
             st.turn += 1;
             st.final_answer = Some(wrap.summary);
             rt.checkpoint(st).await.map_err(harness_to_handler)?;
-            destroy_sandbox(ctx, app.clone(), rt).await?;
+            destroy_sandbox(ctx, app, rt).await?;
             Ok(Json(summarize(
                 st,
                 cost_of(rt, st),
@@ -320,7 +370,7 @@ async fn drive_and_settle(
             st.status = TaskStatus::Failed;
             st.error = Some(reason);
             rt.checkpoint(st).await.map_err(harness_to_handler)?;
-            destroy_sandbox(ctx, app.clone(), rt).await?;
+            destroy_sandbox(ctx, app, rt).await?;
             Ok(Json(summarize(
                 st,
                 cost_of(rt, st),
@@ -331,7 +381,7 @@ async fn drive_and_settle(
             st.turn += 1;
             st.status = TaskStatus::Cancelled;
             rt.checkpoint(st).await.map_err(harness_to_handler)?;
-            destroy_sandbox(ctx, app.clone(), rt).await?;
+            destroy_sandbox(ctx, app, rt).await?;
             Ok(Json(summarize(
                 st,
                 cost_of(rt, st),
@@ -339,6 +389,25 @@ async fn drive_and_settle(
             )))
         }
     }
+}
+
+/// Settle a run whose terminal status was already set (orchestrated path —
+/// `run_orchestrated` writes `Done`/`Failed` + answer/error): bump the turn,
+/// checkpoint, destroy the sandbox, summarize.
+async fn settle_terminal(
+    ctx: &ObjectContext<'_>,
+    app: Arc<AppState>,
+    rt: &RestateRuntime<'_, '_>,
+    st: &mut LoopState,
+) -> Result<Json<TurnSummary>, HandlerError> {
+    st.turn += 1; // fresh per-turn key for the final checkpoint
+    rt.checkpoint(st).await.map_err(harness_to_handler)?;
+    destroy_sandbox(ctx, app, rt).await?;
+    Ok(Json(summarize(
+        st,
+        cost_of(rt, st),
+        ctx.invocation_id().to_string(),
+    )))
 }
 
 fn cost_of(rt: &RestateRuntime<'_, '_>, st: &LoopState) -> f64 {
@@ -362,14 +431,16 @@ fn summarize(st: &LoopState, cost_usd: f64, invocation_id: String) -> TurnSummar
     }
 }
 
-/// Bootstrap an HTTP server for the Session object AND the Worker service on
-/// `addr` (CLI `serve`). One endpoint, one deployment — Restate discovers
-/// both services from it.
+/// Bootstrap an HTTP server for the Session object AND the Worker/Planner/
+/// Judge services on `addr` (CLI `serve`). One endpoint, one deployment —
+/// Restate discovers every service from it.
 pub async fn serve(app: Arc<AppState>, addr: SocketAddr) {
     HttpServer::new(
         Endpoint::builder()
             .bind(Session(app.clone()))
-            .bind(crate::worker::Worker(app))
+            .bind(crate::worker::Worker(app.clone()))
+            .bind(crate::planner::Planner(app.clone()))
+            .bind(crate::judge::Judge(app))
             .build(),
     )
     .listen_and_serve(addr)

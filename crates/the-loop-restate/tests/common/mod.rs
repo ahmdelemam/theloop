@@ -30,8 +30,8 @@ use the_loop_harness::{
     ToolAnnotations, ToolContext, ToolError, ToolKind, ToolOutput, ToolRegistry, ToolSpec,
 };
 use the_loop_llm::{LlmProvider, ModelCaps, PricePerMtok};
-use the_loop_restate::Worker as RestateWorker;
 pub use the_loop_restate::{AppState, Session};
+use the_loop_restate::{Judge as RestateJudge, Planner as RestatePlanner, Worker as RestateWorker};
 use the_loop_sandbox::{
     ExecResult, ExecSpec, SandboxBackend, SandboxCreateOptions, SandboxError, SandboxHandle,
     SandboxNetwork,
@@ -354,12 +354,14 @@ pub async fn register_deployment(port: u16) {
     }
 }
 
-/// One endpoint serving BOTH services (Session VO + Worker service) — a
-/// single deployment registration covers both.
+/// One endpoint serving EVERY service (Session VO + Worker/Planner/Judge
+/// services) — a single deployment registration covers all of them.
 pub fn endpoint_for(app: Arc<AppState>) -> Endpoint {
     Endpoint::builder()
         .bind(Session(app.clone()))
-        .bind(RestateWorker(app))
+        .bind(RestateWorker(app.clone()))
+        .bind(RestatePlanner(app.clone()))
+        .bind(RestateJudge(app))
         .build()
 }
 
@@ -375,11 +377,25 @@ fn test_client() -> reqwest::Client {
 }
 
 pub async fn submit(session_id: &str, text: &str, idempotency_key: &str) -> SendResponse {
+    submit_body(
+        session_id,
+        serde_json::json!({ "text": text }),
+        idempotency_key,
+    )
+    .await
+}
+
+/// Submit an arbitrary body (mode/agent overrides — phase-05 tests).
+pub async fn submit_body(
+    session_id: &str,
+    body: serde_json::Value,
+    idempotency_key: &str,
+) -> SendResponse {
     let client = test_client();
     let resp = client
         .post(format!("{INGRESS}/Session/{session_id}/submit/send"))
         .header("idempotency-key", idempotency_key)
-        .json(&serde_json::json!({ "text": text }))
+        .json(&body)
         .send()
         .await
         .expect("POST submit/send");
@@ -1025,6 +1041,18 @@ pub async fn invoke_worker(handoff: &the_loop_types::SubagentHandoff) -> reqwest
         .send()
         .await
         .expect("POST Worker/execute")
+}
+
+/// Invoke the Planner service directly and SYNCHRONOUSLY — `POST /Planner/plan`
+/// returns the TaskPlan (200) or a terminal error (5xx).
+pub async fn invoke_planner(req: &the_loop_types::PlanRequest) -> reqwest::Response {
+    let client = test_client();
+    client
+        .post(format!("{INGRESS}/Planner/plan"))
+        .json(req)
+        .send()
+        .await
+        .expect("POST Planner/plan")
 }
 
 // ---------------------------------------------------------------------------

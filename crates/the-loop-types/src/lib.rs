@@ -6,12 +6,17 @@
 
 pub mod events;
 pub mod message;
+pub mod planning;
 pub mod session;
 pub mod subagent;
 
 pub use events::{AgentEvent, RiskLevel, SubagentStatus, TaskStatus};
 pub use message::{
     ContentBlock, ImageSource, Message, ModelResponse, Role, StopReason, ToolResultPart, Usage,
+};
+pub use planning::{
+    CheckResult, JudgeRequest, JudgeVerdict, PlanRequest, PlanStep, SessionMode, TaskPlan,
+    execution_order, validate_plan,
 };
 pub use session::{
     EVENT_RING_CAP, EventRing, LoopStateHeader, PendingApprovalWire, RingEntry, RunOverrides,

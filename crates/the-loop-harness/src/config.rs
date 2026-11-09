@@ -194,6 +194,11 @@ fn merge_limits(default: &Limits, loaded: &Limits) -> Limits {
         } else {
             loaded.max_spawn_depth
         },
+        max_judge_iterations: if loaded.max_judge_iterations == 0 {
+            default.max_judge_iterations
+        } else {
+            loaded.max_judge_iterations
+        },
     }
 }
 

@@ -14,7 +14,7 @@ Phase PRs each carry a "Parent verification" section documenting what was re-che
 | 4 | [#4](https://github.com/ahmdelemam/theloop/pull/4) | Phase 2 harness core | ✅ merged | 66 | spec §14 conformance (13/14), docker sandbox integration |
 | 5 | [#5](https://github.com/ahmdelemam/theloop/pull/5) | Phase 3 Restate session | ✅ merged | 94 | crash recovery, segmentation, live E2E `pong` |
 | 6 | [#6](https://github.com/ahmdelemam/theloop/pull/6) | Phase 4 subagents | ✅ merged | 115 | live 7-turn explore run through real gateway |
-| 7 | #7 | Phase 5 planner+judge | 🔄 in progress | — | — |
+| 7 | [#7](https://github.com/ahmdelemam/theloop/pull/7) | Phase 5 planner+judge | 🚀 open | 7 (planning) + 17 (types) | 7/7 planning ×2 fresh servers; clippy/fmt clean |
 | 8 | — | Phase 6 parallel DAG | ⏳ | — | — |
 | 9 | — | Phase 7 MCP | ⏳ | — | — |
 | 10 | — | Phase 8 production | ⏳ | — | — |
@@ -39,6 +39,16 @@ Phase PRs each carry a "Parent verification" section documenting what was re-che
   stopped at the tool-CALL turn. Fixed: one `{role: tool}` object per result;
   multi-block text joins to a string. Regression: unit + env-gated live
   multi-turn test.
+- **PR #7 (planner+judge):** the recovered Phase-5 branch had all 7 planning
+  tests hanging (sessions stuck `Running/turn 0`, `usage 0`). Root cause was
+  NOT the planner handler — it was the orchestrated `Worker.execute`: the test
+  fixture seeded only the `judge` subagent loop, so plan steps (`implement`/
+  `explore`) fell back to `QueryLoop::from_config_for_subagent(".")`, read the
+  real repo config (wrong `commandcode` provider for the mock session), the
+  worker errored, and the session never settled (poll_done timed out). Fixed
+  by seeding the worker loops; also folded the synthesis step's token usage
+  into the session (planner/judge stay separate services with their own
+  budgets).
 - Test-infra conventions carried forward: `Worker::start_threaded`,
   `serialize_tests()`, `test_client()` (30s), fresh server per gate run.
 

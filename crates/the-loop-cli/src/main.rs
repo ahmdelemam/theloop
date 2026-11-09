@@ -62,6 +62,9 @@ enum Command {
         /// Poll interval for --wait.
         #[arg(long, default_value = "500")]
         poll_ms: u64,
+        /// Execution mode: direct (default) | orchestrated (Planner → workers → Judge).
+        #[arg(long, default_value = "direct")]
+        mode: String,
     },
 
     /// Show the durable status of a session.
@@ -172,6 +175,7 @@ async fn run(command: Command) -> anyhow::Result<()> {
             wait,
             ingress,
             poll_ms,
+            mode,
         } => {
             let session_id = session.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
             let client = reqwest::Client::new();
@@ -187,6 +191,10 @@ async fn run(command: Command) -> anyhow::Result<()> {
                     text: goal.clone(),
                     agent: Some(agent),
                     overrides: None,
+                    mode: match mode.as_str() {
+                        "orchestrated" => Some(the_loop_types::SessionMode::Orchestrated),
+                        _ => None,
+                    },
                 })
                 .send()
                 .await?;
