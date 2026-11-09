@@ -406,7 +406,7 @@ mod tests {
         let order = execution_order(&p).unwrap();
         let ids: Vec<&str> = order.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(ids, vec!["a", "c", "b"]);
-        p.steps[1].depends_on.clear();
+        // a → b while b → a already holds = a real cycle.
         p.steps[0].depends_on = vec!["b".into()];
         assert!(execution_order(&p).unwrap_err().contains("cycle"));
     }
