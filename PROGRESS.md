@@ -1,0 +1,53 @@
+# the-loop — implementation progress
+
+Each phase of `plans/` lands as ONE verified PR, stacked on the previous.
+Conventions: branch `phase/NN-name` → PR to main → parent verifies independently → merge.
+Phase PRs each carry a "Parent verification" section documenting what was re-checked.
+
+## Status
+
+| # | PR | Phase | Status | Tests | Verified |
+|---|----|-------|--------|-------|----------|
+| 1 | [#1](https://github.com/ahmdelemam/theloop/pull/1) | DataRobot purge → CommandCode gateway | ✅ merged | — (docs) | grep 0 hits; gateway facts re-probed live |
+| 2 | [#2](https://github.com/ahmdelemam/theloop/pull/2) | Phase 0 scaffold | ✅ merged | 0 (stubs) | build/test/clippy/fmt; Restate health |
+| 3 | [#3](https://github.com/ahmdelemam/theloop/pull/3) | Phase 1 LLM providers | ✅ merged | 28 | wiremock + live gateway (3 env-gated) |
+| 4 | [#4](https://github.com/ahmdelemam/theloop/pull/4) | Phase 2 harness core | ✅ merged | 66 | spec §14 conformance (13/14), docker sandbox integration |
+| 5 | [#5](https://github.com/ahmdelemam/theloop/pull/5) | Phase 3 Restate session | ✅ merged | 94 | crash recovery, segmentation, live E2E `pong` |
+| 6 | [#6](https://github.com/ahmdelemam/theloop/pull/6) | Phase 4 subagents | ✅ merged | 115 | live 7-turn explore run through real gateway |
+| 7 | #7 | Phase 5 planner+judge | 🔄 in progress | — | — |
+| 8 | — | Phase 6 parallel DAG | ⏳ | — | — |
+| 9 | — | Phase 7 MCP | ⏳ | — | — |
+| 10 | — | Phase 8 production | ⏳ | — | — |
+| 11 | — | Phase 9 HITL | ⏳ | — | — |
+| 12 | — | Phase 10 GitOps+k3d | ⏳ | — | — |
+| 13 | — | Phase 11 memory | ⏳ | — | — |
+| 14 | — | Phase 12 evals | ⏳ | — | — |
+
+## Parent-verification findings (fixed before merge)
+
+- **PR #5 (Restate):** three defects the subagent's green run missed — (1) test
+  workers died with each `#[tokio::test]` runtime (fixed: dedicated-thread +
+  multi-thread-runtime workers); (2) parallel tests raced newest-deployment
+  routing (fixed: per-binary test serialization gate); (3) CLI `serve --register`
+  posted to the ingress port and registered before listening (fixed: `--admin`
+  + serve-first + retry). Also bounded all test HTTP clients (was: 44-minute
+  silent hang).
+- **PR #6 (subagents):** the child's reported "gateway quirk" was a wire bug —
+  tool-result messages were emitted as a nested array inside `messages`
+  (`400 Invalid input: expected object, received array`). It survived Phases
+  1–3 because mock-LLM tests never validate wire shape and the live test
+  stopped at the tool-CALL turn. Fixed: one `{role: tool}` object per result;
+  multi-block text joins to a string. Regression: unit + env-gated live
+  multi-turn test.
+- Test-infra conventions carried forward: `Worker::start_threaded`,
+  `serialize_tests()`, `test_client()` (30s), fresh server per gate run.
+
+## Environment
+
+- Rust 1.99.1 (pinned), edition 2024; macOS arm64.
+- Restate 1.6 via `docker compose` (ingress :8080, admin :9070); restate-sdk
+  pinned 0.12.0 (ADR-002 matrix).
+- LLM: CommandCode gateway (`COMMANDCODE_API_KEY`, env-only) — main
+  `deepseek/deepseek-v4-pro`, fast `deepseek/deepseek-v4-flash`.
+- Sandbox: Docker backend (colima; `DOCKER_HOST=unix://$HOME/.colima/default/docker.sock`)
+  for integration tests, local_fs for unit/live-CLI runs.
