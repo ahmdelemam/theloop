@@ -259,7 +259,11 @@ pub fn validate_plan(plan: &TaskPlan, known_agent_types: &[String]) -> Result<()
 /// independent steps keep their plan order (deterministic). The plan must
 /// already pass [`validate_plan`].
 pub fn execution_order(plan: &TaskPlan) -> Result<Vec<PlanStep>, String> {
-    validate_plan(plan, &[])?; // structural checks (agents re-checked by caller)
+    if plan.steps.is_empty() {
+        return Err("plan has no steps".to_string());
+    }
+    // Agent types are validated by the caller against its known set; here we
+    // only order (and detect cycles) structurally.
     let mut remaining: Vec<&PlanStep> = plan.steps.iter().collect();
     let mut done: Vec<String> = Vec::new();
     let mut ordered: Vec<PlanStep> = Vec::new();
