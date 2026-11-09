@@ -30,8 +30,8 @@ use the_loop_harness::{
     ToolAnnotations, ToolContext, ToolError, ToolKind, ToolOutput, ToolRegistry, ToolSpec,
 };
 use the_loop_llm::{LlmProvider, ModelCaps, PricePerMtok};
-use the_loop_restate::{Judge as RestateJudge, Planner as RestatePlanner, Worker as RestateWorker};
 pub use the_loop_restate::{AppState, Session};
+use the_loop_restate::{Judge as RestateJudge, Planner as RestatePlanner, Worker as RestateWorker};
 use the_loop_sandbox::{
     ExecResult, ExecSpec, SandboxBackend, SandboxCreateOptions, SandboxError, SandboxHandle,
     SandboxNetwork,
@@ -377,7 +377,12 @@ fn test_client() -> reqwest::Client {
 }
 
 pub async fn submit(session_id: &str, text: &str, idempotency_key: &str) -> SendResponse {
-    submit_body(session_id, serde_json::json!({ "text": text }), idempotency_key).await
+    submit_body(
+        session_id,
+        serde_json::json!({ "text": text }),
+        idempotency_key,
+    )
+    .await
 }
 
 /// Submit an arbitrary body (mode/agent overrides — phase-05 tests).

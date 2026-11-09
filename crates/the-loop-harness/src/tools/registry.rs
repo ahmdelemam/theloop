@@ -53,7 +53,9 @@ impl ToolRegistry {
         registry.register(Arc::new(crate::tools::shell::ShellTool::new()));
         registry.register(Arc::new(crate::tools::todos::WriteTodosTool::new()));
         registry.register(Arc::new(crate::tools::skills::LoadSkillTool::new()));
-        registry.register(Arc::new(crate::tools::escalate_to_plan::EscalateToPlanTool::new()));
+        registry.register(Arc::new(
+            crate::tools::escalate_to_plan::EscalateToPlanTool::new(),
+        ));
         registry
     }
 

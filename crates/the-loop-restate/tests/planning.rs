@@ -273,7 +273,11 @@ async fn plan_rejects_unknown_agent() {
         context: None,
     })
     .await;
-    assert_eq!(resp.status().as_u16(), 500, "unknown agent must be terminal");
+    assert_eq!(
+        resp.status().as_u16(),
+        500,
+        "unknown agent must be terminal"
+    );
     let body = resp.text().await.unwrap_or_default();
     assert!(
         body.contains("unknown agent type `ghost`"),
@@ -318,10 +322,7 @@ async fn judge_approve_sets_done() {
     assert!(content.contains("unit tests pass"), "rubric in evidence");
     assert!(content.contains("true"), "check command in evidence");
     assert!(content.contains("exit 0"), "check result in evidence");
-    assert!(
-        content.contains("synthesis-done"),
-        "synthesis in evidence"
-    );
+    assert!(content.contains("synthesis-done"), "synthesis in evidence");
 }
 
 /// `orchestrated_end_to_end` (deliverable): two dependent steps run in plan

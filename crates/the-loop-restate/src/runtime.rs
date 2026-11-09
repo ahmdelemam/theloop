@@ -96,10 +96,7 @@ impl<'a, 'ctx> RestateRuntime<'a, 'ctx> {
 
     /// The attached session sandbox (cloned; None before attach).
     pub fn sandbox(&self) -> Option<SandboxHandle> {
-        self.handle
-            .lock()
-            .expect("sandbox lock poisoned")
-            .clone()
+        self.handle.lock().expect("sandbox lock poisoned").clone()
     }
 
     /// Set the checkpoint watermark after loading persisted messages, so the

@@ -109,7 +109,10 @@ impl JudgeVerdict {
             return Ok(v);
         }
         let start = trimmed.find('{').ok_or_else(|| {
-            format!("verdict is not a JSON object: {:.200}", text.replace('\n', " "))
+            format!(
+                "verdict is not a JSON object: {:.200}",
+                text.replace('\n', " ")
+            )
         })?;
         let mut depth = 0i32;
         let mut in_string = false;
@@ -286,6 +289,7 @@ pub fn execution_order(plan: &TaskPlan) -> Result<Vec<PlanStep>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::str::FromStr;
 
     fn plan() -> TaskPlan {
         TaskPlan {
@@ -319,7 +323,10 @@ mod tests {
 
     #[test]
     fn mode_parse_and_display() {
-        assert_eq!(SessionMode::from_str("direct").unwrap(), SessionMode::Direct);
+        assert_eq!(
+            SessionMode::from_str("direct").unwrap(),
+            SessionMode::Direct
+        );
         assert_eq!(
             SessionMode::from_str("orchestrated").unwrap(),
             SessionMode::Orchestrated
@@ -336,7 +343,11 @@ mod tests {
         // Empty steps.
         let mut empty = plan();
         empty.steps.clear();
-        assert!(validate_plan(&empty, &known).unwrap_err().contains("no steps"));
+        assert!(
+            validate_plan(&empty, &known)
+                .unwrap_err()
+                .contains("no steps")
+        );
 
         // Unknown agent type.
         let mut ghost = plan();
@@ -347,16 +358,16 @@ mod tests {
         // Unknown dependency target.
         let mut bad_dep = plan();
         bad_dep.steps[0].depends_on = vec!["nope".into()];
-        assert!(validate_plan(&bad_dep, &known)
-            .unwrap_err()
-            .contains("unknown step `nope`"));
+        assert!(
+            validate_plan(&bad_dep, &known)
+                .unwrap_err()
+                .contains("unknown step `nope`")
+        );
 
         // Cycle.
         let mut cycle = plan();
         cycle.steps[0].depends_on = vec!["s2".into()];
-        assert!(validate_plan(&cycle, &known)
-            .unwrap_err()
-            .contains("cycle"));
+        assert!(validate_plan(&cycle, &known).unwrap_err().contains("cycle"));
     }
 
     #[test]
@@ -445,10 +456,8 @@ mod tests {
 
     #[test]
     fn verdict_parse_handles_wrapped_and_exact_json() {
-        let exact = JudgeVerdict::parse(
-            r#"{"verdict":"reject","reason":"cannot be done"}"#,
-        )
-        .unwrap();
+        let exact =
+            JudgeVerdict::parse(r#"{"verdict":"reject","reason":"cannot be done"}"#).unwrap();
         assert_eq!(
             exact,
             JudgeVerdict::Reject {

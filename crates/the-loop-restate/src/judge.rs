@@ -62,9 +62,9 @@ impl Judge {
                 // verdict; otherwise fail loudly.
                 parse_verdict(&wrap.summary)
             }
-            Ok(RunOutcome::Failed(reason)) => Err(HandlerError::from(TerminalError::new(
-                format!("judge loop failed: {reason}"),
-            ))),
+            Ok(RunOutcome::Failed(reason)) => Err(HandlerError::from(TerminalError::new(format!(
+                "judge loop failed: {reason}"
+            )))),
             Ok(RunOutcome::Cancelled) => {
                 Err(restate_sdk::prelude::TerminalError::new_with_code(409, "cancelled").into())
             }

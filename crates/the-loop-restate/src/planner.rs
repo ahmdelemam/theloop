@@ -11,8 +11,8 @@ use std::sync::Arc;
 
 use restate_sdk::prelude::*;
 use the_loop_harness::HarnessError;
-use the_loop_llm::{ModelCaps, ModelRequest};
 use the_loop_llm::structured::complete_structured;
+use the_loop_llm::{ModelCaps, ModelRequest};
 use the_loop_types::{Message, PlanRequest, TaskPlan, validate_plan};
 
 use crate::app::AppState;
@@ -106,7 +106,9 @@ pub(crate) async fn resolve_role_model(
     let registry = &app.registry;
     let fallback = |e: String| HandlerError::from(TerminalError::new(e));
     if let Some(alias) = explicit {
-        let entry = registry.resolve(alias).map_err(|e| fallback(e.to_string()))?;
+        let entry = registry
+            .resolve(alias)
+            .map_err(|e| fallback(e.to_string()))?;
         return Ok((
             entry.id.clone(),
             entry.provider.clone(),
@@ -115,7 +117,9 @@ pub(crate) async fn resolve_role_model(
         ));
     }
     if let Some(alias) = registry_role_alias(registry, role) {
-        let entry = registry.resolve(alias).map_err(|e| fallback(e.to_string()))?;
+        let entry = registry
+            .resolve(alias)
+            .map_err(|e| fallback(e.to_string()))?;
         return Ok((
             entry.id.clone(),
             entry.provider.clone(),

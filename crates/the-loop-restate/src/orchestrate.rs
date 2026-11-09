@@ -130,8 +130,7 @@ pub async fn run_orchestrated(
         // 4. Deterministic checks — cheap and objective FIRST (phase-05
         // plan verification order). Pass/fail is not up to an LLM.
         let check_results = run_checks(ctx, app, rt, &plan.checks).await?;
-        let failed: Vec<&CheckResult> =
-            check_results.iter().filter(|c| c.exit_code != 0).collect();
+        let failed: Vec<&CheckResult> = check_results.iter().filter(|c| c.exit_code != 0).collect();
         if !failed.is_empty() {
             // Revise WITHOUT a judge LLM call (hard rule 5).
             let feedback = format!(
@@ -213,7 +212,8 @@ async fn synthesize(
     goal: &str,
     results: &BTreeMap<String, SubagentReport>,
 ) -> Result<String, HandlerError> {
-    let (model_id, provider_id, _, max_output) = resolve_role_model(app, "summarizer", None).await?;
+    let (model_id, provider_id, _, max_output) =
+        resolve_role_model(app, "summarizer", None).await?;
     let provider = app
         .llm_for(&provider_id)
         .map_err(|e| HandlerError::from(TerminalError::new(e)))?;
@@ -243,9 +243,7 @@ async fn synthesize(
                 provider
                     .complete(request, None)
                     .await
-                    .map(|resp| {
-                        Json(resp.message.text().map(str::to_string).unwrap_or_default())
-                    })
+                    .map(|resp| Json(resp.message.text().map(str::to_string).unwrap_or_default()))
                     .map_err(llm_to_handler)
             }
         })

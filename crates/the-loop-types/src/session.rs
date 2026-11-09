@@ -253,6 +253,7 @@ mod tests {
                 model_alias: Some("fast".into()),
                 max_turns: Some(3),
             }),
+            mode: Some(SessionMode::Direct),
         };
         let json = serde_json::to_string(&msg).unwrap();
         let back: UserMessage = serde_json::from_str(&json).unwrap();

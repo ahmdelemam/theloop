@@ -66,7 +66,9 @@ impl Tool for GitDiffTool {
             "docker" => {
                 // Git runs inside the container against /workspace (the
                 // sandbox image must ship git — documented requirement).
-                let scope = path.map(|p| format!(" -- {}", shell_single_quote(&p))).unwrap_or_default();
+                let scope = path
+                    .map(|p| format!(" -- {}", shell_single_quote(&p)))
+                    .unwrap_or_default();
                 let stat_flag = if stat { " --stat" } else { "" };
                 ctx.sandbox_backend
                     .exec(
@@ -80,7 +82,11 @@ impl Tool for GitDiffTool {
             }
             _ => {
                 // local_fs: run host `git` against the workspace directory.
-                let mut cmd = vec!["git".to_string(), "-C".to_string(), ctx.sandbox.workspace.clone()];
+                let mut cmd = vec![
+                    "git".to_string(),
+                    "-C".to_string(),
+                    ctx.sandbox.workspace.clone(),
+                ];
                 cmd.push("diff".to_string());
                 if stat {
                     cmd.push("--stat".to_string());
@@ -90,7 +96,10 @@ impl Tool for GitDiffTool {
                     cmd.push(p.clone());
                 }
                 ctx.sandbox_backend
-                    .exec(&ctx.sandbox, ExecSpec::new(cmd).with_timeout(Duration::from_secs(115)))
+                    .exec(
+                        &ctx.sandbox,
+                        ExecSpec::new(cmd).with_timeout(Duration::from_secs(115)),
+                    )
                     .await
             }
         }
@@ -126,7 +135,7 @@ mod tests {
     use super::*;
     use crate::tools::spec::ToolContext;
     use std::sync::Arc;
-    use the_loop_sandbox::{LocalFsSandboxBackend, SandboxBackend};
+    use the_loop_sandbox::{LocalFsSandboxBackend, SandboxBackend, SandboxHandle};
 
     fn tool_ctx(workspace: &std::path::Path, session: &str) -> ToolContext {
         let backend: Arc<dyn SandboxBackend> = Arc::new(LocalFsSandboxBackend::new(
@@ -186,11 +195,12 @@ mod tests {
 
         let ctx = tool_ctx(&repo, "gittest");
         let tool = GitDiffTool::new();
-        let out = tool
-            .execute(&ctx, serde_json::json!({}))
-            .await
-            .unwrap();
-        assert!(out.text.contains("+after"), "diff must show the change: {}", out.text);
+        let out = tool.execute(&ctx, serde_json::json!({})).await.unwrap();
+        assert!(
+            out.text.contains("+after"),
+            "diff must show the change: {}",
+            out.text
+        );
         assert!(out.text.contains("-before"), "{}", out.text);
 
         // Scoped to a path with no changes → "(no changes)".
@@ -211,9 +221,11 @@ mod tests {
             .execute(&ctx, serde_json::json!({}))
             .await
             .unwrap();
-        // git exits 128 on a non-repository; the tool reports it as text.
+        // git exits 128/129 on a non-repository; the tool reports it as text.
         assert!(
-            out.text.contains("exit code: 128") || out.text.contains("not a git repository"),
+            out.text.contains("exit code: 128")
+                || out.text.contains("exit code: 129")
+                || out.text.to_lowercase().contains("not a git repository"),
             "non-repo must be a normal, visible result: {}",
             out.text
         );

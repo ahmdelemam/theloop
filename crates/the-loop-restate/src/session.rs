@@ -129,7 +129,10 @@ impl Session {
         }
 
         // Direct mode (the DEFAULT — no Planner call): drive the ONE loop.
-        let outcome = loop_.drive(&rt, &mut st).await.map_err(harness_to_handler)?;
+        let outcome = loop_
+            .drive(&rt, &mut st)
+            .await
+            .map_err(harness_to_handler)?;
         if matches!(outcome, RunOutcome::Done(_)) && st.orchestrate {
             // The main agent escalated via `escalate_to_plan`: continue with
             // the orchestrated pipeline for the original goal on the SAME
