@@ -14,6 +14,9 @@
 
 pub mod app;
 pub mod error;
+pub mod judge;
+pub mod orchestrate;
+pub mod planner;
 pub mod runtime;
 pub mod session;
 pub mod store;
@@ -21,6 +24,8 @@ pub mod worker;
 
 pub use app::AppState;
 pub use error::harness_to_handler;
+pub use judge::Judge;
+pub use planner::Planner;
 pub use runtime::RestateRuntime;
 pub use session::{Session, SessionImpl, serve};
 pub use store::{StateKv, checkpoint_state, load_state};

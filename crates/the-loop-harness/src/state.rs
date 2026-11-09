@@ -207,6 +207,11 @@ pub struct LoopState {
     /// agents, parent depth + 1 for children. `spawn_subagent` is denied when
     /// `depth >= max_spawn_depth`.
     pub depth: u32,
+    /// Set by the `escalate_to_plan` durable tool (phase-05): the Session
+    /// switches to the orchestrated pipeline when the current direct run
+    /// settles. Invocation-scoped in v1 (not persisted in the header — an
+    /// escalated run completes within one invocation).
+    pub orchestrate: bool,
 }
 
 impl LoopState {
@@ -237,6 +242,7 @@ impl LoopState {
             error: None,
             model_alias: None,
             depth: 0,
+            orchestrate: false,
         }
     }
 

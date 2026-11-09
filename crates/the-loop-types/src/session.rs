@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::events::{AgentEvent, RiskLevel, TaskStatus};
 use crate::message::Usage;
+use crate::planning::SessionMode;
 
 /// A user submission to a session: the first goal AND every follow-up.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -22,6 +23,11 @@ pub struct UserMessage {
     /// only; persisted in the header so resume honors them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overrides: Option<RunOverrides>,
+    /// Execution mode (phase-05 plan §mode routing): `direct` (default, no
+    /// Planner) vs `orchestrated` (Planner → workers → checks → Judge). The
+    /// main agent can also escalate a direct run via `escalate_to_plan`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<SessionMode>,
 }
 
 impl UserMessage {
@@ -30,6 +36,7 @@ impl UserMessage {
             text: text.into(),
             agent: None,
             overrides: None,
+            mode: None,
         }
     }
 }

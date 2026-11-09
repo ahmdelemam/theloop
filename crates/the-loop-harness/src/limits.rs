@@ -21,6 +21,9 @@ pub struct Limits {
     /// Subagent spawn depth cap (phase-04 plan §recursion policy): v1 = 1 —
     /// only the main session agent may spawn.
     pub max_spawn_depth: u32,
+    /// Max Judge `Revise` verdicts (or check-failure replans) before the
+    /// orchestrated run fails (phase-05 plan §guardrail, default 3).
+    pub max_judge_iterations: u32,
 }
 
 impl Default for Limits {
@@ -36,6 +39,7 @@ impl Default for Limits {
             doom_loop_warn: 3,
             doom_loop_stop: 5,
             max_spawn_depth: 1,
+            max_judge_iterations: 3,
         }
     }
 }

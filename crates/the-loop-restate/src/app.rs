@@ -72,6 +72,9 @@ pub struct AppState {
     /// Spawnable agent definitions from `config/agents.yaml`, validated at
     /// startup (phase-04 plan §agents.yaml loader).
     pub agents: Mutex<AgentConfig>,
+    /// Named prompts from `config/prompts/*.md` (planner.md, ...) loaded at
+    /// startup; the Planner service reads `planner` (phase-05 plan).
+    pub prompts: Mutex<BTreeMap<String, String>>,
     /// Subagent loops keyed by agent type — registry filtered by the agent's
     /// allow/deny lists, policy from the definition (phase-04 plan §Worker).
     pub subagent_loops: Mutex<BTreeMap<String, Arc<QueryLoop>>>,
@@ -134,6 +137,22 @@ impl AppState {
         let artifacts: Arc<dyn ArtifactStore> =
             Arc::new(FsArtifactStore::new(repo_root.join("artifacts")));
 
+        // Named prompts (phase-05 plan §Planner): config/prompts/*.md.
+        let mut prompts = BTreeMap::new();
+        let prompts_dir = repo_root.join("config").join("prompts");
+        if let Ok(entries) = std::fs::read_dir(&prompts_dir) {
+            for entry in entries.filter_map(Result::ok) {
+                let path = entry.path();
+                if path.extension().is_some_and(|e| e == "md") {
+                    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                        if let Ok(body) = std::fs::read_to_string(&path) {
+                            prompts.insert(stem.to_string(), body);
+                        }
+                    }
+                }
+            }
+        }
+
         Ok(Arc::new(Self {
             repo_root: repo_root.to_path_buf(),
             providers,
@@ -143,6 +162,7 @@ impl AppState {
             limits: harness.limits.clone(),
             loops: Mutex::new(BTreeMap::new()),
             agents: Mutex::new(agents),
+            prompts: Mutex::new(prompts),
             subagent_loops: Mutex::new(BTreeMap::new()),
             llm_retry: llm_retry_policy(),
             tool_retry: tool_retry_policy(),
@@ -185,6 +205,7 @@ impl AppState {
             limits,
             loops: Mutex::new(loops),
             agents: Mutex::new(AgentConfig::default()),
+            prompts: Mutex::new(BTreeMap::new()),
             subagent_loops: Mutex::new(BTreeMap::new()),
             llm_retry: llm_retry_policy(),
             tool_retry: tool_retry_policy(),
@@ -206,6 +227,24 @@ impl AppState {
             .lock()
             .expect("subagent loops lock poisoned")
             .insert(agent_type.into(), Arc::new(loop_));
+    }
+
+    /// Test hook: seed a named prompt (planner marker assertions).
+    pub fn test_seed_prompt(&self, name: &str, body: &str) {
+        self.prompts
+            .lock()
+            .expect("prompts lock poisoned")
+            .insert(name.to_string(), body.to_string());
+    }
+
+    /// A named prompt from `config/prompts/{name}.md` (phase-05 plan §Planner).
+    pub fn prompt(&self, name: &str) -> Result<String, String> {
+        self.prompts
+            .lock()
+            .expect("prompts lock poisoned")
+            .get(name)
+            .cloned()
+            .ok_or_else(|| format!("no prompt `{name}` (config/prompts/{name}.md)"))
     }
 
     /// Record a handler invocation (replay-proof: distinct invocation ids).

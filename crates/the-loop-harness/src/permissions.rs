@@ -95,7 +95,7 @@ impl Rule {
 fn argument_string(tool_name: &str, input: &serde_json::Value) -> Option<String> {
     match tool_name {
         "shell" => input["command"].as_str().map(|s| s.trim().to_string()),
-        "read_file" | "write_file" | "edit_file" | "glob_search" | "grep" => {
+        "read_file" | "write_file" | "edit_file" | "glob_search" | "grep" | "git_diff" => {
             input["path"].as_str().map(String::from)
         }
         "load_skill" => input["name"].as_str().map(String::from),
