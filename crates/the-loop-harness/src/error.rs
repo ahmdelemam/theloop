@@ -31,4 +31,9 @@ pub enum HarnessError {
     /// A stop reason the harness cannot act on (spec §3: terminal).
     #[error("unexpected stop reason: {0}")]
     UnexpectedStop(String),
+    /// The Restate invocation (or an awaited child) was cancelled — durable
+    /// futures resolve with the SDK's 409 `cancelled` terminal error
+    /// (phase-04 plan §cancel propagation).
+    #[error("cancelled")]
+    Cancelled,
 }

@@ -9,6 +9,7 @@ use the_loop_types::{
     AgentEvent, ContentBlock, Message, ModelResponse, StopReason, TaskStatus, Usage,
 };
 
+use crate::agents::AgentConfig;
 use crate::artifacts::ArtifactStore;
 use crate::config::{AgentProfile, HarnessConfig, SandboxLaunchConfig};
 use crate::context::ContextPipeline;
@@ -47,6 +48,7 @@ pub enum RunOutcome {
 }
 
 /// The harness loop: tools + permissions + hooks + context (phase-02 plan).
+#[derive(Clone)]
 pub struct QueryLoop {
     pub registry: Arc<ToolRegistry>,
     pub permissions: Arc<PermissionPolicy>,
@@ -55,6 +57,8 @@ pub struct QueryLoop {
     pub agent: AgentProfile,
     pub limits: Limits,
     pub sandbox: SandboxLaunchConfig,
+    /// Spawnable agent definitions (phase-04); empty when spawning is off.
+    pub agents: Arc<AgentConfig>,
 }
 
 impl QueryLoop {
@@ -70,7 +74,13 @@ impl QueryLoop {
             .map_err(|e| HarnessError::Config(e.to_string()))?;
         let skills = crate::tools::skills::SkillsIndex::load(repo_root.join("config/skills"))?;
         let agent = cfg.resolve_agent(repo_root, agent_name, &registry, &skills)?;
-        let tool_registry = ToolRegistry::builtin(Arc::new(skills));
+        let agents = Arc::new(AgentConfig::from_yaml_entries(&cfg.agents)?);
+        let mut tool_registry = ToolRegistry::builtin(Arc::new(skills));
+        // The main loop may spawn subagents (phase-04); the tool enum comes
+        // from the loaded agents.yaml. Budget slicing uses this loop's limits.
+        tool_registry.enable_spawning(agents.clone(), cfg.limits.clone(), agent.price);
+        // Startup validation: a tool-name typo in agents.yaml fails here.
+        agents.validate(&tool_registry)?;
         let permissions = Arc::new(PermissionPolicy::new(PermissionMode::Default));
         let context = ContextPipeline::new(
             &agent.caps,
@@ -89,10 +99,62 @@ impl QueryLoop {
             agent,
             limits,
             sandbox,
+            agents,
         })
     }
 
-    /// Construct a loop directly (tests).
+    /// Build a SUBAGENT loop (phase-04 plan §Worker): same profile resolution
+    /// as the parent, but the registry is filtered by the agent's allow/deny
+    /// lists (deny wins), the policy is the agent's own (parent intersection
+    /// happens per-invocation in the Worker), and `max_turns` comes from the
+    /// definition. NO spawn tool — children never spawn in v1.
+    pub fn from_config_for_subagent(
+        repo_root: &std::path::Path,
+        agent_type: &str,
+        artifacts: Arc<dyn ArtifactStore>,
+    ) -> Result<Self, HarnessError> {
+        let cfg = HarnessConfig::load(repo_root)?;
+        let registry = the_loop_llm::ModelRegistry::from_file(repo_root.join("config/models.yaml"))
+            .map_err(|e| HarnessError::Config(e.to_string()))?;
+        let skills = crate::tools::skills::SkillsIndex::load(repo_root.join("config/skills"))?;
+        let agents = AgentConfig::from_yaml_entries(&cfg.agents)?;
+        let def = agents
+            .definition(agent_type)
+            .ok_or_else(|| HarnessError::Config(format!("unknown subagent type `{agent_type}`")))?;
+        let agent = cfg.resolve_agent(repo_root, agent_type, &registry, &skills)?;
+        let builtin = ToolRegistry::builtin(Arc::new(skills));
+        builtin.validate_agent_tools(def)?;
+        let tool_registry = builtin.child_registry();
+        let permissions = Arc::new(def.policy_denying_others(&tool_registry));
+        let context = ContextPipeline::new(
+            &agent.caps,
+            agent.context_window,
+            agent.max_output_tokens,
+            cfg.limits.clone(),
+            artifacts,
+        );
+        let mut limits = cfg.limits.clone();
+        limits.max_turns = def.max_turns;
+        let sandbox = cfg.sandbox_launch();
+        Ok(Self {
+            registry: Arc::new(tool_registry),
+            permissions,
+            hooks: Arc::new(HookRegistry::new()),
+            context,
+            // The wire allowlist mirrors the definition's allow list.
+            agent: AgentProfile {
+                tools: Some(def.allow.clone()),
+                ..agent
+            },
+            limits,
+            sandbox,
+            agents: Arc::new(agents),
+        })
+    }
+
+    /// Construct a loop directly (tests). Spawning is OFF unless the caller
+    /// registered the spawn tool via [`ToolRegistry::enable_spawning`]; use
+    /// [`QueryLoop::with_agents`] to attach the definitions.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         registry: Arc<ToolRegistry>,
@@ -111,7 +173,25 @@ impl QueryLoop {
             agent,
             limits,
             sandbox,
+            agents: Arc::new(AgentConfig::default()),
         }
+    }
+
+    /// Attach spawnable agent definitions (phase-04; used by tests and the
+    /// Restate app state).
+    pub fn with_agents(mut self, agents: Arc<AgentConfig>) -> Self {
+        self.agents = agents;
+        self
+    }
+
+    /// Per-invocation runtime config (phase-04 Worker): swap the policy
+    /// (parent ∩ agent) and the budget-capped limits without rebuilding the
+    /// loop.
+    pub fn with_runtime_config(&self, permissions: Arc<PermissionPolicy>, limits: Limits) -> Self {
+        let mut out = self.clone();
+        out.permissions = permissions;
+        out.limits = limits;
+        out
     }
 
     /// Session start: create the sandbox (get-or-create, spec §8), freeze the

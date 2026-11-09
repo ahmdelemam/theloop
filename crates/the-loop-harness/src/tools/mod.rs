@@ -9,6 +9,7 @@ pub mod read_file;
 pub mod registry;
 pub mod shell;
 pub mod skills;
+pub mod spawn_subagent;
 pub mod spec;
 pub mod todos;
 pub mod write_file;

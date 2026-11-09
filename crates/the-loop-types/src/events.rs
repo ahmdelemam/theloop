@@ -72,7 +72,8 @@ impl std::fmt::Display for RiskLevel {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SubagentStatus {
-    Completed,
+    Success,
+    Incomplete,
     Failed,
     Cancelled,
 }
@@ -83,7 +84,8 @@ impl std::fmt::Display for SubagentStatus {
             f,
             "{}",
             match self {
-                SubagentStatus::Completed => "completed",
+                SubagentStatus::Success => "success",
+                SubagentStatus::Incomplete => "incomplete",
                 SubagentStatus::Failed => "failed",
                 SubagentStatus::Cancelled => "cancelled",
             }

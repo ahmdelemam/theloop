@@ -49,20 +49,11 @@ pub enum ApprovalDecision {
     Deny(String),
 }
 
-/// Subagent handoff (Phase 4; type surface reserved now).
-#[derive(Debug, Clone)]
-pub struct SubagentHandoff {
-    pub agent_type: String,
-    pub goal: String,
-    pub budget_remaining: f64,
-}
-
-/// Subagent report (Phase 4).
-#[derive(Debug, Clone)]
-pub struct SubagentReport {
-    pub status: the_loop_types::SubagentStatus,
-    pub summary: String,
-}
+/// Subagent wire types live in `the-loop-types` (phase-04 plan §types);
+/// re-exported here so the runtime port reads naturally.
+pub use the_loop_types::{
+    ArtifactRef, Budget, PermissionPolicySnapshot, SubagentHandoff, SubagentReport, WorkspaceMode,
+};
 
 /// The runtime port (spec §7). Implementations: [`InMemoryRuntime`] (tests),
 /// `RestateRuntime` (Phase 3). `async fn` in trait is intentional — the spec
@@ -220,9 +211,24 @@ impl AgentRuntime for InMemoryRuntime {
 
     async fn spawn_subagent(
         &self,
-        _handoff: SubagentHandoff,
+        handoff: SubagentHandoff,
     ) -> Result<SubagentReport, HarnessError> {
-        Err(HarnessError::Tool("subagents land in Phase 4".to_string()))
+        // The in-memory runtime has no worker service (spawning is a durable
+        // RPC — Restate only). Return a Failed report as the tool result so
+        // in-memory loops stay deterministic; integration tests exercise the
+        // real path.
+        Ok(SubagentReport {
+            subagent_id: handoff.subagent_id,
+            agent_type: handoff.agent_type,
+            status: the_loop_types::SubagentStatus::Failed,
+            summary: String::new(),
+            artifacts: Vec::new(),
+            files_changed: Vec::new(),
+            usage: the_loop_types::Usage::default(),
+            error: Some(
+                "subagent spawning requires the Restate runtime (no in-memory worker)".to_string(),
+            ),
+        })
     }
 
     async fn await_approval(&self, req: ApprovalRequest) -> Result<ApprovalDecision, HarnessError> {

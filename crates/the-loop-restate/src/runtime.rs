@@ -9,7 +9,8 @@ use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Utc};
 use restate_sdk::prelude::{
-    ContextReadState, ContextSideEffects, Json, ObjectContext, RunFuture, RunRetryPolicy,
+    ContextClient, ContextReadState, ContextSideEffects, Json, ObjectContext, RunFuture,
+    RunRetryPolicy,
 };
 use the_loop_harness::{
     AgentRuntime, ApprovalDecision, ApprovalRequest, HarnessError, LoopState, QueryLoop,
@@ -102,7 +103,7 @@ impl<'a, 'ctx> RestateRuntime<'a, 'ctx> {
 
 /// Classify an LLM error for the `ctx.run` closure: only transient kinds are
 /// retryable; everything else becomes a `TerminalError` (no retries).
-fn llm_to_handler(e: LlmError) -> restate_sdk::prelude::HandlerError {
+pub(crate) fn llm_to_handler(e: LlmError) -> restate_sdk::prelude::HandlerError {
     match e.kind {
         LlmErrorKind::Auth
         | LlmErrorKind::BadRequest
@@ -111,6 +112,13 @@ fn llm_to_handler(e: LlmError) -> restate_sdk::prelude::HandlerError {
         | LlmErrorKind::Refusal => restate_sdk::prelude::TerminalError::new(e.to_string()).into(),
         _ => restate_sdk::prelude::HandlerError::from(e),
     }
+}
+
+/// The SDK resolves in-flight durable futures with a 409 `cancelled`
+/// terminal error when Restate cancels the invocation (phase-04 plan
+/// §cancel propagation).
+pub(crate) fn terminal_is_cancelled(e: &restate_sdk::prelude::TerminalError) -> bool {
+    e.code() == 409 && e.message() == "cancelled"
 }
 
 impl AgentRuntime for RestateRuntime<'_, '_> {
@@ -142,6 +150,7 @@ impl AgentRuntime for RestateRuntime<'_, '_> {
             .await;
         match result {
             Ok(resp) => Ok(resp.into_inner()),
+            Err(terminal) if terminal_is_cancelled(&terminal) => Err(HarnessError::Cancelled),
             Err(terminal) => Err(HarnessError::Llm(LlmError::new(
                 LlmErrorKind::Transient,
                 format!("LLM step failed after Restate retries: {terminal}"),
@@ -194,6 +203,9 @@ impl AgentRuntime for RestateRuntime<'_, '_> {
             .await;
         match result {
             Ok(res) => res.into_inner(),
+            Err(terminal) if terminal_is_cancelled(&terminal) => {
+                ToolResult::error(&call.id, "cancelled")
+            }
             Err(terminal) => ToolResult::error(
                 &call.id,
                 format!("sandbox unreachable after Restate retries: {terminal}"),
@@ -203,9 +215,41 @@ impl AgentRuntime for RestateRuntime<'_, '_> {
 
     async fn spawn_subagent(
         &self,
-        _handoff: SubagentHandoff,
+        handoff: SubagentHandoff,
     ) -> Result<SubagentReport, HarnessError> {
-        Err(HarnessError::Tool("subagents land in Phase 4".to_string()))
+        self.emit(AgentEvent::SubagentStarted {
+            subagent_id: handoff.subagent_id.clone(),
+            agent_type: handoff.agent_type.clone(),
+        });
+        // Durable RPC: the Worker service call runs in the HANDLER context —
+        // never inside a `ctx.run` closure (spec §5.1, phase-04 plan). The
+        // journal records the call; replay reuses its result instead of
+        // re-spawning (integration-tested in `subagents.rs`).
+        let result: Result<Json<SubagentReport>, restate_sdk::prelude::TerminalError> = self
+            .ctx
+            .service_client::<crate::worker::WorkerClient>()
+            .execute(Json(handoff.clone()))
+            .call()
+            .await;
+        match result {
+            Ok(Json(report)) => {
+                self.emit(AgentEvent::SubagentFinished {
+                    subagent_id: report.subagent_id.clone(),
+                    status: report.status,
+                });
+                Ok(report)
+            }
+            Err(e) => {
+                let text = e.to_string();
+                if text.contains("cancelled") {
+                    Err(HarnessError::Cancelled)
+                } else {
+                    Err(HarnessError::Tool(format!(
+                        "subagent invocation failed: {text}"
+                    )))
+                }
+            }
+        }
     }
 
     async fn await_approval(&self, req: ApprovalRequest) -> Result<ApprovalDecision, HarnessError> {

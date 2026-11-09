@@ -5,6 +5,7 @@
 //! trait, with [`InMemoryRuntime`] for tests today and `RestateRuntime`
 //! (Phase 3) tomorrow — one loop, two runtimes (spec §7).
 
+pub mod agents;
 pub mod artifacts;
 pub mod config;
 pub mod context;
@@ -18,8 +19,9 @@ pub mod runtime;
 pub mod state;
 pub mod tools;
 
+pub use agents::{AgentConfig, AgentDefinition, SpawnToolConfig};
 pub use artifacts::{ArtifactStore, FsArtifactStore};
-pub use config::{AgentProfile, AgentProfileYaml, HarnessConfig, SandboxLaunchConfig};
+pub use config::{AgentProfile, HarnessConfig, SandboxLaunchConfig};
 pub use context::{ContextPipeline, TokenBudget};
 pub use error::HarnessError;
 pub use events::EventBuffer;

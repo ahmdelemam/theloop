@@ -30,6 +30,7 @@ use the_loop_harness::{
     ToolAnnotations, ToolContext, ToolError, ToolKind, ToolOutput, ToolRegistry, ToolSpec,
 };
 use the_loop_llm::{LlmProvider, ModelCaps, PricePerMtok};
+use the_loop_restate::Worker as RestateWorker;
 pub use the_loop_restate::{AppState, Session};
 use the_loop_sandbox::{
     ExecResult, ExecSpec, SandboxBackend, SandboxCreateOptions, SandboxError, SandboxHandle,
@@ -248,13 +249,13 @@ pub struct Worker {
 }
 
 impl Worker {
-    /// Bind an ephemeral port, serve the Session object, register the
-    /// deployment with the running Restate server.
+    /// Bind an ephemeral port, serve the Session object AND the Worker
+    /// service, register the deployment with the running Restate server.
     pub async fn start(app: Arc<AppState>) -> Self {
         ensure_restate().await;
         let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let endpoint = Endpoint::builder().bind(Session(app.clone())).build();
+        let endpoint = endpoint_for(app.clone());
         let task = tokio::spawn(async move {
             HttpServer::new(endpoint).serve(listener).await;
         });
@@ -287,7 +288,7 @@ impl Worker {
         let listener = std::net::TcpListener::bind("0.0.0.0:0").expect("bind worker listener");
         let port = listener.local_addr().expect("local_addr").port();
         listener.set_nonblocking(true).expect("set_nonblocking");
-        let endpoint = Endpoint::builder().bind(Session(app)).build();
+        let endpoint = endpoint_for(app);
         std::thread::Builder::new()
             .name(format!("the-loop-worker-{port}"))
             .spawn(move || {
@@ -351,6 +352,15 @@ pub async fn register_deployment(port: u16) {
             resp.text().await.unwrap_or_default()
         );
     }
+}
+
+/// One endpoint serving BOTH services (Session VO + Worker service) — a
+/// single deployment registration covers both.
+pub fn endpoint_for(app: Arc<AppState>) -> Endpoint {
+    Endpoint::builder()
+        .bind(Session(app.clone()))
+        .bind(RestateWorker(app))
+        .build()
 }
 
 // ---------------------------------------------------------------------------
@@ -798,6 +808,223 @@ impl SandboxBackend for CountingBackend {
         self.destroys.fetch_add(1, Ordering::SeqCst);
         self.inner.destroy(handle).await
     }
+}
+
+// ---------------------------------------------------------------------------
+// Phase-4 helpers: subagent spawning, worker invocation, cancellation
+// ---------------------------------------------------------------------------
+
+/// A refusal/content-filter response (drives `RunOutcome::Failed`).
+pub fn refusal_response() -> serde_json::Value {
+    serde_json::json!({
+        "choices": [{
+            "message": { "role": "assistant", "content": "I cannot do this" },
+            "finish_reason": "content_filter"
+        }],
+        "usage": { "prompt_tokens": 3, "completion_tokens": 2 }
+    })
+}
+
+/// Build the app for a spawning session: the MAIN loop gets the
+/// `spawn_subagent` tool (agent enum from `agents`), and one subagent loop is
+/// seeded per `subagents` entry.
+#[allow(clippy::too_many_arguments)]
+pub async fn build_spawning_app(
+    script: Vec<serde_json::Value>,
+    limits: Limits,
+    tools: Vec<Arc<dyn Tool>>,
+    hooks: Vec<Arc<dyn Hook>>,
+    permissions: Arc<PermissionPolicy>,
+    context_window: u64,
+    max_output: u32,
+    agents: the_loop_harness::AgentConfig,
+    subagents: Vec<(String, QueryLoop)>,
+) -> (
+    Arc<AppState>,
+    Arc<MockLlm>,
+    Arc<CountingBackend>,
+    tempfile::TempDir,
+) {
+    build_spawning_app_with_delay(
+        script,
+        Duration::from_millis(25),
+        limits,
+        tools,
+        hooks,
+        permissions,
+        context_window,
+        max_output,
+        agents,
+        subagents,
+    )
+    .await
+}
+
+/// [`build_spawning_app`] with a configurable per-response delay (the
+/// cancellation test keeps the child's LLM call in flight).
+#[allow(clippy::too_many_arguments)]
+pub async fn build_spawning_app_with_delay(
+    script: Vec<serde_json::Value>,
+    delay: Duration,
+    limits: Limits,
+    tools: Vec<Arc<dyn Tool>>,
+    hooks: Vec<Arc<dyn Hook>>,
+    permissions: Arc<PermissionPolicy>,
+    context_window: u64,
+    max_output: u32,
+    agents: the_loop_harness::AgentConfig,
+    subagents: Vec<(String, QueryLoop)>,
+) -> (
+    Arc<AppState>,
+    Arc<MockLlm>,
+    Arc<CountingBackend>,
+    tempfile::TempDir,
+) {
+    let llm = MockLlm::start_with_delay(script, delay).await;
+    let provider: Arc<dyn LlmProvider> =
+        Arc::new(the_loop_llm::adapters::OpenAiCompatibleProvider::new_test(
+            reqwest::Client::new(),
+            format!("http://{}", llm.addr),
+            "",
+        ));
+    let tmp = tempfile::tempdir().unwrap();
+    let backend = Arc::new(CountingBackend::new(Arc::new(
+        the_loop_sandbox::LocalFsSandboxBackend::new(tmp.path().join("artifacts")),
+    )));
+    let artifacts: Arc<dyn ArtifactStore> =
+        Arc::new(FsArtifactStore::new(tmp.path().join("artifacts")));
+    let skills = the_loop_harness::SkillsIndex::load(tmp.path().join("skills")).unwrap();
+    let mut registry = ToolRegistry::builtin(Arc::new(skills));
+    for tool in &tools {
+        registry.register(tool.clone());
+    }
+    let agent = test_agent(context_window, max_output);
+    // The main loop may spawn: tool enum from the loaded agent config,
+    // budget slicing from these limits and the parent price.
+    registry.enable_spawning(Arc::new(agents.clone()), limits.clone(), agent.price);
+    let context = ContextPipeline::new(
+        &agent.caps,
+        context_window,
+        max_output,
+        limits.clone(),
+        artifacts.clone(),
+    );
+    let mut hook_registry = HookRegistry::new();
+    for h in &hooks {
+        hook_registry.push(h.clone());
+    }
+    let loop_ = QueryLoop::new(
+        Arc::new(registry),
+        permissions,
+        Arc::new(hook_registry),
+        context,
+        agent,
+        limits.clone(),
+        SandboxLaunchConfig {
+            image: String::new(),
+            network: SandboxNetwork::Isolated,
+            workspace_mount: tmp.path().join("artifacts").join("ws"),
+            memory_limit_mb: None,
+            cpu_quota: None,
+        },
+    )
+    .with_agents(Arc::new(agents.clone()));
+    let app = AppState::for_tests(loop_, provider, backend.clone(), limits, artifacts);
+    app.test_set_agents(agents);
+    for (agent_type, subagent_loop) in subagents {
+        app.seed_subagent(agent_type, subagent_loop);
+    }
+    (app, llm, backend, tmp)
+}
+
+/// A subagent QueryLoop for tests: filtered registry + the definition's own
+/// policy + the agent's max_turns (mirrors `QueryLoop::from_config_for_subagent`;
+/// the Worker intersects the parent snapshot per invocation).
+#[allow(clippy::too_many_arguments)]
+pub fn subagent_loop(
+    agent_type: &str,
+    workspace: the_loop_types::WorkspaceMode,
+    allow: &[&str],
+    deny: &[&str],
+    max_turns: u32,
+    report_max_tokens: usize,
+    registry: Arc<ToolRegistry>,
+    context: ContextPipeline,
+    agent: AgentProfile,
+    limits: Limits,
+    workspace_mount: std::path::PathBuf,
+) -> QueryLoop {
+    let def = the_loop_harness::AgentDefinition {
+        description: format!("test {agent_type}"),
+        model: agent.model_alias.clone(),
+        system_prompt_file: String::new(),
+        workspace,
+        allow: allow.iter().map(|s| s.to_string()).collect(),
+        deny: deny.iter().map(|s| s.to_string()).collect(),
+        max_turns,
+        report_max_tokens,
+    };
+    let permissions = Arc::new(def.policy_denying_others(&registry));
+    QueryLoop::new(
+        Arc::new(registry.child_registry()),
+        permissions,
+        Arc::new(HookRegistry::new()),
+        context,
+        AgentProfile {
+            tools: Some(def.allow.clone()),
+            ..agent
+        },
+        Limits {
+            max_turns,
+            ..limits
+        },
+        SandboxLaunchConfig {
+            image: String::new(),
+            network: SandboxNetwork::Isolated,
+            workspace_mount,
+            memory_limit_mb: None,
+            cpu_quota: None,
+        },
+    )
+}
+
+/// A subagent AgentProfile: distinct system prompt marker so tests can tell
+/// parent and child LLM requests apart.
+pub fn subagent_agent(agent_type: &str, context_window: u64, max_output: u32) -> AgentProfile {
+    let mut agent = test_agent(context_window, max_output);
+    agent.name = agent_type.to_string();
+    agent.system_prompt = format!("TEST CHILD PROMPT ({agent_type})");
+    agent
+}
+
+/// Cancel an invocation through the Restate admin API (server 1.6).
+pub async fn cancel_invocation(invocation_id: &str) {
+    let client = test_client();
+    let resp = client
+        .delete(format!("{ADMIN}/invocations/{invocation_id}"))
+        .send()
+        .await
+        .expect("DELETE /invocations/{id}");
+    if !resp.status().is_success() {
+        panic!(
+            "cancel failed: {} {}",
+            resp.status(),
+            resp.text().await.unwrap_or_default()
+        );
+    }
+}
+
+/// Invoke the Worker service directly and SYNCHRONOUSLY (e.g. to hit the
+/// depth gate) — `POST /Worker/execute` returns the handler result or a 5xx
+/// terminal error (unlike `/send`, which always answers 202).
+pub async fn invoke_worker(handoff: &the_loop_types::SubagentHandoff) -> reqwest::Response {
+    let client = test_client();
+    client
+        .post(format!("{INGRESS}/Worker/execute"))
+        .json(handoff)
+        .send()
+        .await
+        .expect("POST Worker/execute")
 }
 
 // ---------------------------------------------------------------------------

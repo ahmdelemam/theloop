@@ -6,17 +6,20 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use futures::future::join_all;
-use the_loop_llm::ToolSpecWire;
-use the_loop_types::AgentEvent;
+use the_loop_llm::{PricePerMtok, ToolSpecWire};
+use the_loop_types::{AgentEvent, Budget, ContentBlock, Role, SubagentHandoff, SubagentStatus};
 
+use crate::agents::{AgentConfig, SpawnToolConfig};
 use crate::error::HarnessError;
 use crate::hooks::HookRegistry;
+use crate::limits::Limits;
 use crate::permissions::{Decision, PermissionPolicy};
 use crate::runtime::{AgentRuntime, ApprovalDecision, ApprovalRequest};
 use crate::state::LoopState;
 use crate::tools::output::spill_result;
 use crate::tools::skills::SkillsIndex;
-use crate::tools::spec::{Tool, ToolContext, ToolResult, ToolUse};
+use crate::tools::spawn_subagent::SpawnSubagentTool;
+use crate::tools::spec::{Tool, ToolContext, ToolKind, ToolResult, ToolUse};
 use the_loop_types::RiskLevel;
 
 /// All builtin tools, keyed by name (BTreeMap → deterministic wire order).
@@ -24,6 +27,9 @@ use the_loop_types::RiskLevel;
 pub struct ToolRegistry {
     tools: BTreeMap<String, Arc<dyn Tool>>,
     skills: Arc<SkillsIndex>,
+    /// Spawning config (agents + parent limits/price) — set by
+    /// [`ToolRegistry::enable_spawning`]; the durable dispatch path needs it.
+    spawn: Option<SpawnToolConfig>,
 }
 
 impl ToolRegistry {
@@ -31,6 +37,7 @@ impl ToolRegistry {
         Self {
             tools: BTreeMap::new(),
             skills,
+            spawn: None,
         }
     }
 
@@ -50,6 +57,69 @@ impl ToolRegistry {
 
     pub fn register(&mut self, tool: Arc<dyn Tool>) {
         self.tools.insert(tool.spec().name.clone(), tool);
+    }
+
+    /// Enable `spawn_subagent` (phase-04 plan): registers the tool with an
+    /// `agent_type` enum from the loaded agents.yaml and stores the spawn
+    /// config the durable dispatch path needs (budget slicing, depth gate).
+    pub fn enable_spawning(
+        &mut self,
+        agents: Arc<AgentConfig>,
+        limits: Limits,
+        price: PricePerMtok,
+    ) {
+        let types = agents.spawnable_types();
+        self.spawn = Some(SpawnToolConfig {
+            agents,
+            limits,
+            price,
+        });
+        self.register(Arc::new(SpawnSubagentTool::new(&types)));
+    }
+
+    /// Registered tool names (deterministic order) — used to validate
+    /// `config/agents.yaml` allow/deny lists at startup.
+    pub fn names(&self) -> Vec<String> {
+        self.tools.keys().cloned().collect()
+    }
+
+    /// The child's registry (phase-04 plan §Worker): identical tools MINUS
+    /// the spawn tool — children never spawn in v1. Unallowed tools are NOT
+    /// dropped here: the wire allowlist hides them from the model and
+    /// [`crate::agents::AgentDefinition::policy_denying_others`] denies them
+    /// at runtime, so the denial is visible as a policy decision.
+    pub fn child_registry(&self) -> Self {
+        let mut out = Self {
+            tools: BTreeMap::new(),
+            skills: self.skills.clone(),
+            spawn: None,
+        };
+        for (name, tool) in &self.tools {
+            if name == "spawn_subagent" {
+                continue;
+            }
+            out.tools.insert(name.clone(), tool.clone());
+        }
+        out
+    }
+
+    /// Validate one agent definition's tool names against this registry
+    /// (fail fast on YAML typos — phase-04 plan §risks).
+    pub fn validate_agent_tools(
+        &self,
+        def: &crate::agents::AgentDefinition,
+    ) -> Result<(), HarnessError> {
+        let mut known = self.names();
+        known.push("spawn_subagent".to_string());
+        for tool in def.allow.iter().chain(def.deny.iter()) {
+            if !known.iter().any(|k| k == tool) {
+                return Err(HarnessError::Config(format!(
+                    "unknown tool `{tool}` (known: {})",
+                    known.join(", ")
+                )));
+            }
+        }
+        Ok(())
     }
 
     pub fn get(&self, name: &str) -> Option<&Arc<dyn Tool>> {
@@ -116,7 +186,9 @@ impl ToolRegistry {
         for group in groups {
             let parallel = group.len() > 1;
             let group_results: Vec<ToolResult> = if parallel {
-                // Cap concurrency at max_parallel_tools.
+                // Cap concurrency at max_parallel_tools. Read-only Local calls
+                // only — durable tools are never read-only, so they never
+                // enter a parallel group.
                 let mut chunked = Vec::new();
                 for chunk in group.chunks(max_parallel.max(1)) {
                     let futures: Vec<_> = chunk
@@ -124,7 +196,7 @@ impl ToolRegistry {
                         .map(|call| {
                             let step = format!("tool.{}.{}.{}", st.turn, call.name, call.id);
                             async move {
-                                self.run_one(rt, ctx_ref, permissions, hooks, call, &step)
+                                self.run_one(rt, ctx_ref, permissions, hooks, call, &step, None)
                                     .await
                             }
                         })
@@ -136,7 +208,7 @@ impl ToolRegistry {
                 let call = group[0];
                 let step = format!("tool.{}.{}.{}", st.turn, call.name, call.id);
                 vec![
-                    self.run_one(rt, ctx_ref, permissions, hooks, call, &step)
+                    self.run_one(rt, ctx_ref, permissions, hooks, call, &step, Some(&mut *st))
                         .await,
                 ]
             };
@@ -151,7 +223,10 @@ impl ToolRegistry {
     }
 
     /// The per-call pipeline (spec §5.2): validate → permission → hooks →
-    /// execute (runtime-owned) → spill → post hook.
+    /// execute (runtime-owned) → spill → post hook. `st` is only set for
+    /// sequential calls (durable tools need it for handoff building and
+    /// budget deduction; parallel read-only batches never touch it).
+    #[allow(clippy::too_many_arguments)]
     async fn run_one<R: AgentRuntime>(
         &self,
         rt: &R,
@@ -160,6 +235,7 @@ impl ToolRegistry {
         hooks: &HookRegistry,
         call: &ToolUse,
         step: &str,
+        st: Option<&mut LoopState>,
     ) -> ToolResult {
         let started = rt.now();
         let finish = |rt: &R, res: ToolResult| {
@@ -266,6 +342,16 @@ impl ToolRegistry {
             Err(e) => return finish(rt, ToolResult::error(&call.id, format!("hook error: {e}"))),
         }
 
+        // 3b. Durable tools dispatch through the runtime (spec §5.1): the
+        // service call runs in the handler context — NEVER inside a journaled
+        // `ctx.run` closure.
+        if spec.kind == ToolKind::Durable {
+            return finish(
+                rt,
+                self.dispatch_durable(rt, ctx, permissions, st, call).await,
+            );
+        }
+
         // 4. Execute through the runtime (timeout inside; Restate journals it).
         // Note: `input` may have been rewritten by a Modify hook.
         let mut effective_call = call.clone();
@@ -290,6 +376,170 @@ impl ToolRegistry {
         }
 
         finish(rt, result)
+    }
+
+    /// Durable tool dispatch (spec §5.1, phase-04 plan §spawn_subagent):
+    /// builds the handoff from the parent's state and delegates to the
+    /// runtime — the ONLY path that may call `rt.spawn_subagent`.
+    async fn dispatch_durable<R: AgentRuntime>(
+        &self,
+        rt: &R,
+        ctx: &ToolContext,
+        permissions: &PermissionPolicy,
+        st: Option<&mut LoopState>,
+        call: &ToolUse,
+    ) -> ToolResult {
+        match call.name.as_str() {
+            "spawn_subagent" => {
+                self.spawn_subagent_dispatch(rt, ctx, permissions, st, call)
+                    .await
+            }
+            other => ToolResult::error(
+                &call.id,
+                format!("durable tool `{other}` has no runtime dispatch path"),
+            ),
+        }
+    }
+
+    /// Build the [`SubagentHandoff`] and call the Worker service through the
+    /// runtime (phase-04 plan). Child usage is deducted from the parent's
+    /// `st.usage` so parent budgets tighten (phase-04 plan §budgets).
+    async fn spawn_subagent_dispatch<R: AgentRuntime>(
+        &self,
+        rt: &R,
+        ctx: &ToolContext,
+        permissions: &PermissionPolicy,
+        st: Option<&mut LoopState>,
+        call: &ToolUse,
+    ) -> ToolResult {
+        let Some(st) = st else {
+            // Durable tools are never read-only → never in a parallel group.
+            return ToolResult::error(
+                &call.id,
+                "internal: durable tool dispatched without loop state".to_string(),
+            );
+        };
+        let Some(spawn) = self.spawn.clone() else {
+            return ToolResult::error(
+                &call.id,
+                "spawn_subagent is not configured for this loop (no spawnable agents.yaml definitions)"
+                    .to_string(),
+            );
+        };
+        // Depth gate (phase-04 plan §recursion policy): the main session
+        // agent (depth 0) may spawn; children (depth 1) may not.
+        if st.depth >= spawn.limits.max_spawn_depth {
+            return ToolResult::error(
+                &call.id,
+                format!(
+                    "max spawn depth reached (depth {}) — subagents cannot spawn subagents in v1",
+                    st.depth
+                ),
+            );
+        }
+        let agent_type = call.input["agent_type"].as_str().unwrap_or_default();
+        let Some(def) = spawn.agents.definition(agent_type) else {
+            return ToolResult::error(
+                &call.id,
+                format!(
+                    "unknown agent type `{agent_type}` (available: {})",
+                    spawn.agents.spawnable_types().join(", ")
+                ),
+            );
+        };
+        let task = call.input["task"].as_str().unwrap_or_default().to_string();
+        let subagent_id = rt.uuid().to_string();
+        let cost_so_far = spawn.price.cost_usd(
+            st.usage.input_tokens,
+            st.usage.cached_input_tokens,
+            st.usage.output_tokens,
+        );
+        let handoff = SubagentHandoff {
+            parent_session_id: st.session_id.clone(),
+            subagent_id,
+            agent_type: agent_type.to_string(),
+            task,
+            context_summary: build_handoff_summary(st),
+            artifacts: Vec::new(),
+            depth: st.depth + 1,
+            budget_remaining: Budget {
+                turns: spawn.limits.max_turns.saturating_sub(st.turn),
+                max_total_tokens: spawn
+                    .limits
+                    .max_total_tokens
+                    .saturating_sub(st.total_tokens()),
+                max_cost_usd: (spawn.limits.max_cost_usd - cost_so_far).max(0.0),
+            },
+            parent_policy: permissions.snapshot(),
+            parent_sandbox: ctx.sandbox.clone().into(),
+            workspace: def.workspace,
+        };
+        let report = match rt.spawn_subagent(handoff).await {
+            Ok(report) => report,
+            Err(e) => {
+                return ToolResult::error(&call.id, format!("subagent call failed: {e}"));
+            }
+        };
+        // Child usage tightens the parent budget (phase-04 plan §budgets).
+        st.usage.add(&report.usage);
+        let text = report.render_tool_result();
+        match report.status {
+            SubagentStatus::Success | SubagentStatus::Incomplete => ToolResult::ok(&call.id, text),
+            SubagentStatus::Failed | SubagentStatus::Cancelled => ToolResult::error(&call.id, text),
+        }
+    }
+}
+
+/// Condensed parent state for the child's first user message (phase-04 plan
+/// §context firewall): the goal plus a progress digest of assistant text and
+/// tool-call NAMES — never raw tool output dumps.
+pub fn build_handoff_summary(st: &LoopState) -> String {
+    const ITEM_CAP: usize = 200;
+    const LINES_CAP: usize = 30;
+    const SUMMARY_CAP: usize = 4_000;
+
+    let goal = st
+        .messages
+        .iter()
+        .find(|m| m.role == Role::User)
+        .and_then(|m| m.text())
+        .unwrap_or("(no goal recorded)");
+
+    let mut lines: Vec<String> = Vec::new();
+    for m in &st.messages {
+        match m.role {
+            Role::Assistant => {
+                if let Some(t) = m.text() {
+                    lines.push(format!("assistant: {}", truncate_chars(t, ITEM_CAP)));
+                }
+                for block in m.tool_uses() {
+                    if let ContentBlock::ToolUse { name, .. } = block {
+                        lines.push(format!("tool call: {name}"));
+                    }
+                }
+            }
+            // Tool outputs are elided — the child gets summaries only.
+            Role::Tool => lines.push("(tool results elided)".to_string()),
+            _ => {}
+        }
+    }
+    lines.reverse();
+
+    let mut out = String::new();
+    out.push_str("## Goal (parent)\n");
+    out.push_str(truncate_chars(goal, 1_000));
+    out.push_str("\n\n## Progress (parent)\n");
+    for line in lines.into_iter().take(LINES_CAP) {
+        out.push_str(&line);
+        out.push('\n');
+    }
+    truncate_chars(&out, SUMMARY_CAP).to_string()
+}
+
+fn truncate_chars(s: &str, cap: usize) -> &str {
+    match s.char_indices().nth(cap) {
+        Some((idx, _)) => &s[..idx],
+        None => s,
     }
 }
 
