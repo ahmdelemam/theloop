@@ -109,8 +109,9 @@ impl From<&ContentBlock> for ToolUse {
 }
 
 /// One tool result handed back to the model (view over
-/// `ContentBlock::ToolResult`).
-#[derive(Debug, Clone, PartialEq)]
+/// `ContentBlock::ToolResult`). Serde round-trips so Restate can journal it
+/// (`ctx.run` output, Phase 3).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolResult {
     pub tool_use_id: String,
     pub content: Vec<ToolResultPart>,

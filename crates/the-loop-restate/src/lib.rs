@@ -1,6 +1,25 @@
-//! the-loop-restate: durable execution via Restate (Session Virtual Object,
-//! Planner/Worker/Judge services). The ONLY crate allowed to depend on
-//! `restate-sdk`. Phase 3+.
+//! the-loop-restate: durable execution via Restate (phase-03 plan,
+//! agent-loop-spec §7–§9). The ONLY crate allowed to depend on `restate-sdk`.
+//!
+//! - [`Session`] Virtual Object: `submit`, `resume`, shared `status`/`events`.
+//! - [`RestateRuntime`]: the `AgentRuntime` implementation that journals every
+//!   side effect (`ctx.run`), keeps per-turn `msg:{turn:06}` state keys and a
+//!   small `loop_state` header, and segments long runs via a one-way `resume`
+//!   self-send (never an awaited self-call — VO deadlock).
+//! - [`AppState`]: providers, sandbox backend, model registry, retry policies
+//!   — built once at worker startup.
+//!
+//! The agent loop itself is the ONE `QueryLoop::drive` from the harness crate
+//! (spec §7); nothing here reimplements it.
 
-/// Placeholder removed as phases land. See `plans/phase-03-restate-session.md`.
-pub fn placeholder() {}
+pub mod app;
+pub mod error;
+pub mod runtime;
+pub mod session;
+pub mod store;
+
+pub use app::AppState;
+pub use error::harness_to_handler;
+pub use runtime::RestateRuntime;
+pub use session::{Session, SessionImpl, serve};
+pub use store::{StateKv, checkpoint_state, load_state};

@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use the_loop_types::SandboxHandleWire;
 
 /// What kind of network the sandbox gets (agent-loop-spec §13: sandbox network
 /// defaults to none; egress only via allowlist proxy when a task needs it).
@@ -38,6 +39,32 @@ pub struct SandboxHandle {
     pub agent_id: Option<String>,
     /// Workspace location: `/workspace` inside a container; host dir for local_fs.
     pub workspace: String,
+}
+
+impl From<SandboxHandle> for SandboxHandleWire {
+    fn from(h: SandboxHandle) -> Self {
+        Self {
+            backend: h.backend,
+            id: h.id,
+            name: h.name,
+            session_id: h.session_id,
+            agent_id: h.agent_id,
+            workspace: h.workspace,
+        }
+    }
+}
+
+impl From<SandboxHandleWire> for SandboxHandle {
+    fn from(h: SandboxHandleWire) -> Self {
+        Self {
+            backend: h.backend,
+            id: h.id,
+            name: h.name,
+            session_id: h.session_id,
+            agent_id: h.agent_id,
+            workspace: h.workspace,
+        }
+    }
 }
 
 /// Options for [`SandboxBackend::create`].

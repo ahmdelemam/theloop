@@ -25,10 +25,31 @@ pauses; slower iteration than Python, mitigated by crate-level test isolation.
 without re-executing side effects.
 **Decision:** Restate as the outer durability layer: Session Virtual Object,
 Awakeables for HITL, `ctx.run` around every provider call. Pin the server
-image (1.6) and the Rust SDK version in a compatibility table (README).
+image and the Rust SDK version in a compatibility table (below).
 **Consequences:** Journal growth must be managed per turn (spec §8); the Rust
 SDK churn risk is mitigated by keeping `the-loop-restate` the only crate that
 depends on it.
+
+### Version matrix (verified against server 1.6, as of 2026-11-08)
+
+| restate-sdk (Rust) | Server 1.6 |
+|--------------------|:----------:|
+| 0.7                | ✅ |
+| 0.8                | ✅ |
+| 0.9                | ✅ |
+| 0.10               | ✅ |
+| 0.11               | ✅ |
+| **0.12 (pinned)**  | ✅ (used; `min_protocol_version 5`, `max_protocol_version 7`) |
+
+Pinned: `restate-sdk = "=0.12.0"` (workspace dependency), the newest
+sdk-rust release in the upstream compatibility matrix for server 1.6.
+Features requiring Restate ≥ 1.7 (typed ingress clients, `/restate/`
+routes, scope/limit keys) are deliberately unused. Server image pinned in
+`docker-compose.yml` (`docker.restate.dev/restatedev/restate:1.6`, running
+1.6.2). Registration
+goes through the admin API (`:9070`), invocation ingress through `:8080`;
+the worker registers with `http://host.docker.internal:9080` so the
+container can reach the host worker.
 
 ## ADR-003: Pluggable LLM via `LlmProvider`; CommandCode gateway as default
 **Status:** Accepted

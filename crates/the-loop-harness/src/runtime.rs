@@ -75,11 +75,13 @@ pub trait AgentRuntime {
 
     /// Execute one local tool call (timeout enforced here). Returns a tool
     /// result — logical failures are observations, never errors (spec §2).
+    /// Takes the registry's `Arc<dyn Tool>` so durable runtimes can move it
+    /// into a `'static` journaled closure (Phase 3).
     async fn run_local_tool(
         &self,
         step: &str,
         call: &ToolUse,
-        tool: &dyn Tool,
+        tool: Arc<dyn Tool>,
         ctx: &ToolContext,
     ) -> ToolResult;
 
@@ -192,7 +194,7 @@ impl AgentRuntime for InMemoryRuntime {
         &self,
         _step: &str,
         call: &ToolUse,
-        tool: &dyn Tool,
+        tool: Arc<dyn Tool>,
         ctx: &ToolContext,
     ) -> ToolResult {
         let started = self.now();

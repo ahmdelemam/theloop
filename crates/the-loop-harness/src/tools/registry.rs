@@ -271,7 +271,7 @@ impl ToolRegistry {
         let mut effective_call = call.clone();
         effective_call.input = input.clone();
         let mut result = rt
-            .run_local_tool(step, &effective_call, tool.as_ref(), ctx)
+            .run_local_tool(step, &effective_call, tool.clone(), ctx)
             .await;
 
         // 5. Truncate/spill (spec §5.4).

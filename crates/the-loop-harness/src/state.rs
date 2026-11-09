@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
-use the_loop_types::{Message, TaskStatus, Usage};
+use the_loop_types::{LoopStateHeader, Message, TaskStatus, TodoWire, Usage};
 
 use crate::limits::Limits;
 use crate::tools::ToolUse;
@@ -20,6 +20,24 @@ pub struct TodoItem {
     pub text: String,
     /// `pending` | `in_progress` | `done`.
     pub status: String,
+}
+
+impl From<&TodoItem> for TodoWire {
+    fn from(t: &TodoItem) -> Self {
+        Self {
+            text: t.text.clone(),
+            status: t.status.clone(),
+        }
+    }
+}
+
+impl From<&TodoWire> for TodoItem {
+    fn from(t: &TodoWire) -> Self {
+        Self {
+            text: t.text.clone(),
+            status: t.status.clone(),
+        }
+    }
 }
 
 /// Shared, interior-mutable todo list: the loop owns [`LoopState::todos`] and
@@ -177,6 +195,14 @@ pub struct LoopState {
     pub max_tokens_retry: u8,
     /// Turn at which tool results were last cleared (stage 2 cadence).
     pub last_clear_turn: u32,
+    /// Final answer of a `Done` run (set by the Phase 3 settle path; kept in
+    /// the durable header).
+    pub final_answer: Option<String>,
+    /// Terminal error message (Failed/Cancelled; same purpose).
+    pub error: Option<String>,
+    /// Resolved model alias this session runs with (override or agent
+    /// default); persisted so resume rebuilds the same loop.
+    pub model_alias: Option<String>,
 }
 
 impl LoopState {
@@ -203,6 +229,9 @@ impl LoopState {
             doom: DoomLoopDetector::default(),
             max_tokens_retry: 0,
             last_clear_turn: 0,
+            final_answer: None,
+            error: None,
+            model_alias: None,
         }
     }
 
@@ -215,5 +244,43 @@ impl LoopState {
     /// Cumulative input+output tokens (spec §11 budget).
     pub fn total_tokens(&self) -> u64 {
         self.usage.input_tokens + self.usage.cached_input_tokens + self.usage.output_tokens
+    }
+
+    /// Serialize the small durable header (phase-03 plan §state layout). The
+    /// conversation is NOT embedded — it lives in per-turn `msg:{turn:06}`
+    /// keys. `cost_usd` comes from the caller (it knows the agent price);
+    /// `sandbox` and `event_seq` are injected by the Restate state store.
+    pub fn header(&self, cost_usd: f64) -> LoopStateHeader {
+        LoopStateHeader {
+            status: self.status,
+            turn: self.turn,
+            history_head: 0,
+            usage: self.usage,
+            cost_usd,
+            started_at: Some(self.started_at),
+            sandbox: None,
+            todos: self.todos.iter().map(Into::into).collect(),
+            pending_approval: None,
+            final_answer: self.final_answer.clone(),
+            error: self.error.clone(),
+            event_seq: 0,
+            agent_id: Some(self.agent_id.clone()),
+            model_alias: self.model_alias.clone(),
+        }
+    }
+
+    /// Apply a loaded durable header onto a fresh [`LoopState`] (Restate load
+    /// path). Message history is attached separately from the `msg:*` keys.
+    pub fn apply_header(&mut self, h: &LoopStateHeader) {
+        self.status = h.status;
+        self.turn = h.turn;
+        self.usage = h.usage;
+        self.todos = h.todos.iter().map(Into::into).collect();
+        self.final_answer = h.final_answer.clone();
+        self.error = h.error.clone();
+        self.model_alias = h.model_alias.clone();
+        if let Some(t) = h.started_at {
+            self.started_at = t;
+        }
     }
 }
