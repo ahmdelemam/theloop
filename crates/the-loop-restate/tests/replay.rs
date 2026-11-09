@@ -26,6 +26,7 @@ use the_loop_types::TaskStatus;
 /// Kill mid-turn: exactly one LLM request per turn across crash + replay.
 #[tokio::test(flavor = "multi_thread")]
 async fn replay_skips_llm() {
+    let _gate = serialize_tests().await;
     let session_id = unique_id("replay-llm");
     // Turn 0: tool call; turn 1: "done" (EndTurn → stop hook → kill).
     let (app, llm, _backend, _tmp) = build_app(
@@ -41,7 +42,7 @@ async fn replay_skips_llm() {
         4096,
     )
     .await;
-    let _worker = Worker::start(app).await;
+    let _worker = Worker::start_threaded(app).await;
 
     submit(&session_id, "go", &unique_id("ik")).await;
     let s = poll_done(&session_id, Duration::from_secs(90))
@@ -76,6 +77,7 @@ async fn replay_skips_llm() {
 /// handle — one create execution, one workspace with the deterministic name.
 #[tokio::test(flavor = "multi_thread")]
 async fn sandbox_not_duplicated_on_replay() {
+    let _gate = serialize_tests().await;
     let session_id = unique_id("replay-sandbox");
     let (app, _llm, backend, tmp) = build_app(
         vec![text_response("instant")],
@@ -87,7 +89,7 @@ async fn sandbox_not_duplicated_on_replay() {
         4096,
     )
     .await;
-    let _worker = Worker::start(app).await;
+    let _worker = Worker::start_threaded(app).await;
 
     submit(&session_id, "instant", &unique_id("ik")).await;
     let s = poll_done(&session_id, Duration::from_secs(90))

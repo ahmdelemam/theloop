@@ -19,6 +19,7 @@ use the_loop_types::TaskStatus;
 /// and timeout paths (spec §14); results in original call order.
 #[tokio::test(flavor = "multi_thread")]
 async fn every_tool_use_gets_result() {
+    let _gate = serialize_tests().await;
     let session_id = unique_id("conf-allresults");
     let (app, llm, _backend, tmp) = build_app(
         vec![
@@ -38,7 +39,7 @@ async fn every_tool_use_gets_result() {
         4096,
     )
     .await;
-    let _worker = Worker::start(app).await;
+    let _worker = Worker::start_threaded(app).await;
 
     // Put a file in place for the ok read.
     let workspace = tmp.path().join("artifacts").join("ws");
@@ -89,6 +90,7 @@ async fn every_tool_use_gets_result() {
 /// 2. A denied tool is an observation — the loop continues (spec §14).
 #[tokio::test(flavor = "multi_thread")]
 async fn denied_tool_is_observation() {
+    let _gate = serialize_tests().await;
     let session_id = unique_id("conf-deny");
     let (app, llm, _backend, _tmp) = build_app(
         vec![
@@ -103,7 +105,7 @@ async fn denied_tool_is_observation() {
         4096,
     )
     .await;
-    let _worker = Worker::start(app).await;
+    let _worker = Worker::start_threaded(app).await;
 
     submit(&session_id, "do the thing", &unique_id("ik")).await;
     let s = poll_done(&session_id, Duration::from_secs(60))
@@ -123,6 +125,7 @@ async fn denied_tool_is_observation() {
 /// 3. Schema errors go back as observations; the next turn repairs (§14).
 #[tokio::test(flavor = "multi_thread")]
 async fn invalid_args_repair() {
+    let _gate = serialize_tests().await;
     let session_id = unique_id("conf-repair");
     let (app, llm, _backend, tmp) = build_app(
         vec![
@@ -138,7 +141,7 @@ async fn invalid_args_repair() {
         4096,
     )
     .await;
-    let _worker = Worker::start(app).await;
+    let _worker = Worker::start_threaded(app).await;
     let workspace = tmp.path().join("artifacts").join("ws");
     std::fs::create_dir_all(&workspace).unwrap();
     std::fs::write(workspace.join("f.txt"), b"content here").unwrap();
@@ -167,6 +170,7 @@ async fn invalid_args_repair() {
 /// 4. Consecutive read-only calls overlap in time; results in call order (§14).
 #[tokio::test(flavor = "multi_thread")]
 async fn parallel_read_only_batch() {
+    let _gate = serialize_tests().await;
     let session_id = unique_id("conf-parallel");
     let (app, llm, _backend, _tmp) = build_app(
         vec![
@@ -184,7 +188,7 @@ async fn parallel_read_only_batch() {
         4096,
     )
     .await;
-    let _worker = Worker::start(app).await;
+    let _worker = Worker::start_threaded(app).await;
 
     let t0 = std::time::Instant::now();
     submit(&session_id, "probe", &unique_id("ik")).await;
@@ -215,6 +219,7 @@ async fn parallel_read_only_batch() {
 /// 5. Writes and shell are sequential — never overlap (spec §14).
 #[tokio::test(flavor = "multi_thread")]
 async fn writes_are_sequential() {
+    let _gate = serialize_tests().await;
     let session_id = unique_id("conf-sequential");
     let (app, _llm, _backend, _tmp) = build_app(
         vec![
@@ -232,7 +237,7 @@ async fn writes_are_sequential() {
         4096,
     )
     .await;
-    let _worker = Worker::start(app).await;
+    let _worker = Worker::start_threaded(app).await;
 
     let t0 = std::time::Instant::now();
     submit(&session_id, "write", &unique_id("ik")).await;
@@ -250,6 +255,7 @@ async fn writes_are_sequential() {
 /// 6. MaxTokens on plain text → "continue exactly where you stopped" (§14).
 #[tokio::test(flavor = "multi_thread")]
 async fn max_tokens_text_continues() {
+    let _gate = serialize_tests().await;
     let session_id = unique_id("conf-texttrunc");
     let (app, llm, _backend, _tmp) = build_app(
         vec![
@@ -264,7 +270,7 @@ async fn max_tokens_text_continues() {
         4096,
     )
     .await;
-    let _worker = Worker::start(app).await;
+    let _worker = Worker::start_threaded(app).await;
 
     submit(&session_id, "write a long answer", &unique_id("ik")).await;
     let s = poll_done(&session_id, Duration::from_secs(60))
@@ -292,6 +298,7 @@ async fn max_tokens_text_continues() {
 /// max_output_tokens (§14).
 #[tokio::test(flavor = "multi_thread")]
 async fn max_tokens_tool_retry() {
+    let _gate = serialize_tests().await;
     let session_id = unique_id("conf-tooltrunc");
     let (app, llm, _backend, tmp) = build_app(
         vec![
@@ -307,7 +314,7 @@ async fn max_tokens_tool_retry() {
         8192,
     )
     .await;
-    let _worker = Worker::start(app).await;
+    let _worker = Worker::start_threaded(app).await;
     let workspace = tmp.path().join("artifacts").join("ws");
     std::fs::create_dir_all(&workspace).unwrap();
     std::fs::write(workspace.join("f.txt"), b"data").unwrap();
@@ -331,6 +338,7 @@ async fn max_tokens_tool_retry() {
 /// 8. max_turns → one tool-less wrap-up call, status Incomplete (§14).
 #[tokio::test(flavor = "multi_thread")]
 async fn max_turns_wraps_up() {
+    let _gate = serialize_tests().await;
     let session_id = unique_id("conf-wrap");
     let limits = Limits {
         max_turns: 1,
@@ -353,7 +361,7 @@ async fn max_turns_wraps_up() {
         4096,
     )
     .await;
-    let _worker = Worker::start(app).await;
+    let _worker = Worker::start_threaded(app).await;
 
     submit(&session_id, "do stuff", &unique_id("ik")).await;
     let s = poll_done(&session_id, Duration::from_secs(60))
@@ -368,7 +376,8 @@ async fn max_turns_wraps_up() {
     assert!(
         reqs[1]
             .get("tools")
-            .map_or(true, |t| t.as_array().is_some_and(Vec::is_empty))
+            .and_then(|t| t.as_array())
+            .is_none_or(Vec::is_empty)
     );
     assert_eq!(reqs[1]["tool_choice"], "none");
     assert!(all_content(&reqs[1]).contains("status summary"));
@@ -377,6 +386,7 @@ async fn max_turns_wraps_up() {
 /// 9. Doom loop: warning injected at 3 repeats, wrap-up at 5 (§14).
 #[tokio::test(flavor = "multi_thread")]
 async fn doom_loop_detected() {
+    let _gate = serialize_tests().await;
     let session_id = unique_id("conf-doom");
     let limits = Limits {
         doom_loop_warn: 3,
@@ -397,7 +407,7 @@ async fn doom_loop_detected() {
         4096,
     )
     .await;
-    let _worker = Worker::start(app).await;
+    let _worker = Worker::start_threaded(app).await;
     let workspace = tmp.path().join("artifacts").join("ws");
     std::fs::create_dir_all(&workspace).unwrap();
     std::fs::write(workspace.join("f.txt"), b"same file").unwrap();
@@ -421,6 +431,7 @@ async fn doom_loop_detected() {
 /// 10. Serialized tools + system are byte-identical across turns (§14).
 #[tokio::test(flavor = "multi_thread")]
 async fn prefix_stable_across_turns() {
+    let _gate = serialize_tests().await;
     let session_id = unique_id("conf-prefix");
     let (app, llm, _backend, tmp) = build_app(
         vec![
@@ -440,7 +451,7 @@ async fn prefix_stable_across_turns() {
         4096,
     )
     .await;
-    let _worker = Worker::start(app).await;
+    let _worker = Worker::start_threaded(app).await;
     let workspace = tmp.path().join("artifacts").join("ws");
     std::fs::create_dir_all(&workspace).unwrap();
     std::fs::write(workspace.join("f.txt"), b"data").unwrap();
@@ -472,6 +483,7 @@ async fn prefix_stable_across_turns() {
 /// 11. Large outputs spill to artifacts with a one-line pointer (§14/§5.4).
 #[tokio::test(flavor = "multi_thread")]
 async fn spill_large_output() {
+    let _gate = serialize_tests().await;
     let session_id = unique_id("conf-spill");
     let (app, llm, _backend, tmp) = build_app(
         vec![
@@ -486,7 +498,7 @@ async fn spill_large_output() {
         4096,
     )
     .await;
-    let _worker = Worker::start(app).await;
+    let _worker = Worker::start_threaded(app).await;
 
     submit(&session_id, "big", &unique_id("ik")).await;
     let s = poll_done(&session_id, Duration::from_secs(60))
@@ -512,6 +524,7 @@ async fn spill_large_output() {
 /// 12. Stop hook forces continuation, capped at max_stop_hook_retries (§14).
 #[tokio::test(flavor = "multi_thread")]
 async fn stop_hook_forces_continue() {
+    let _gate = serialize_tests().await;
     let session_id = unique_id("conf-stophook");
     let limits = Limits {
         max_stop_hook_retries: 2,
@@ -531,7 +544,7 @@ async fn stop_hook_forces_continue() {
         4096,
     )
     .await;
-    let _worker = Worker::start(app).await;
+    let _worker = Worker::start_threaded(app).await;
 
     submit(&session_id, "finish", &unique_id("ik")).await;
     let s = poll_done(&session_id, Duration::from_secs(60))

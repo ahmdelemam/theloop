@@ -16,7 +16,7 @@
 use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use hyper::body::Bytes;
@@ -43,7 +43,7 @@ pub const INGRESS: &str = "http://localhost:8080";
 pub const ADMIN: &str = "http://localhost:9070";
 
 /// Serializes worker registration across tests (single `Session` service).
-pub static REGISTER_LOCK: Mutex<()> = Mutex::new(());
+pub static REGISTER_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Fail fast (with a clear message) when the Restate server is unreachable.
 pub async fn ensure_restate() {
@@ -63,6 +63,19 @@ pub async fn ensure_restate() {
              start it with `docker compose up -d` in the repo root"
         ),
     }
+}
+
+/// Serialize tests that register workers within one binary.
+///
+/// Restate routes every new invocation for a service to its NEWEST
+/// deployment; two tests registering workers for `Session` in parallel race —
+/// one test's sessions land on the other test's worker (wrong AppState, wrong
+/// mock LLM). Holding this gate for the test body makes registration order
+/// deterministic. Each `#[tokio::test]` has its own runtime; tokio's Mutex
+/// guard is Send, so it works across runtimes.
+pub async fn serialize_tests() -> tokio::sync::MutexGuard<'static, ()> {
+    static GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    GATE.lock().await
 }
 
 pub fn unique_id(tag: &str) -> String {
@@ -155,8 +168,13 @@ impl MockLlm {
         let r = requests.clone();
         let task = tokio::spawn(async move {
             loop {
-                let Ok((stream, _)) = listener.accept().await else {
-                    break;
+                let accepted = listener.accept().await;
+                let (stream, _) = match accepted {
+                    Ok(conn) => conn,
+                    Err(e) => {
+                        eprintln!("[mock-llm] accept loop ended: {e}");
+                        break;
+                    }
                 };
                 let s = s.clone();
                 let r = r.clone();
@@ -189,7 +207,10 @@ impl MockLlm {
                             )
                         }
                     });
-                    let _ = http1::Builder::new().serve_connection(io, service).await;
+                    let res = http1::Builder::new().serve_connection(io, service).await;
+                    if let Err(e) = res {
+                        eprintln!("[mock-llm] connection ended: {e}");
+                    }
                 });
             }
         });
@@ -222,9 +243,8 @@ impl Drop for MockLlm {
 // ---------------------------------------------------------------------------
 
 pub struct Worker {
-    pub app: Arc<AppState>,
-    pub _guard: MutexGuard<'static, ()>,
-    task: Option<tokio::task::JoinHandle<()>>,
+    pub app: Option<Arc<AppState>>,
+    pub task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Worker {
@@ -232,21 +252,73 @@ impl Worker {
     /// deployment with the running Restate server.
     pub async fn start(app: Arc<AppState>) -> Self {
         ensure_restate().await;
-        // Poison-tolerant: a crashed sibling test must not wedge the rest.
-        let guard = REGISTER_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let endpoint = Endpoint::builder().bind(Session(app.clone())).build();
         let task = tokio::spawn(async move {
             HttpServer::new(endpoint).serve(listener).await;
         });
-        register_deployment(port).await;
+        {
+            // Serialize deployment registration across parallel tests; the
+            // guard is dropped before any further await (tokio Mutex, so the
+            // guard is Send).
+            let _guard = REGISTER_LOCK.lock().await;
+            register_deployment(port).await;
+        }
         Self {
-            app,
-            _guard: guard,
+            app: Some(app),
             task: Some(task),
+        }
+    }
+
+    /// Start a worker on its OWN thread and runtime so it outlives every
+    /// test in the binary.
+    ///
+    /// Each `#[tokio::test(flavor = "multi_thread")]` runs in its own tokio
+    /// runtime that is DROPPED when the test returns — any worker task
+    /// spawned inside a test dies with it, Restate then routes invocations to
+    /// a dead deployment and every call on the session fails with RT0010
+    /// 'unexpected closed request stream' (the client's 30s timeout turns it
+    /// into a flaky failure ~1/3 of runs). A dedicated thread owns the serve
+    /// loop, so the deployment stays reachable for the whole binary. One
+    /// thread per test is bounded; the process exit reclaims them.
+    pub async fn start_threaded(app: Arc<AppState>) -> &'static Self {
+        ensure_restate().await;
+        let listener = std::net::TcpListener::bind("0.0.0.0:0").expect("bind worker listener");
+        let port = listener.local_addr().expect("local_addr").port();
+        listener.set_nonblocking(true).expect("set_nonblocking");
+        let endpoint = Endpoint::builder().bind(Session(app)).build();
+        std::thread::Builder::new()
+            .name(format!("the-loop-worker-{port}"))
+            .spawn(move || {
+                // Multi-thread runtime: the restate-sdk bidi-stream server
+                // relies on concurrent tasks; a current_thread runtime resets
+                // streams mid-invocation (the server then replays steps,
+                // double-calling side effects like the mock LLM).
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .enable_all()
+                    .worker_threads(2)
+                    .build()
+                    .expect("worker runtime");
+                rt.block_on(async move {
+                    let listener = tokio::net::TcpListener::from_std(listener).expect("from_std");
+                    let _ = HttpServer::new(endpoint).serve(listener).await;
+                });
+            })
+            .expect("spawn worker thread");
+        {
+            let _guard = REGISTER_LOCK.lock().await;
+            register_deployment(port).await;
+        }
+        Box::leak(Box::new(Self::empty()))
+    }
+
+    /// Worker without an owned task (threaded workers run on their own
+    /// runtime; nothing to abort on drop).
+    pub fn empty() -> Self {
+        Self {
+            app: None,
+            task: None,
         }
     }
 }
@@ -262,7 +334,7 @@ impl Drop for Worker {
 /// Register the worker with the running Restate server (container reaches the
 /// host worker via `host.docker.internal`, set by docker-compose extra_hosts).
 pub async fn register_deployment(port: u16) {
-    let client = reqwest::Client::new();
+    let client = test_client();
     let resp = client
         .post(format!("{ADMIN}/deployments"))
         .json(&serde_json::json!({
@@ -285,8 +357,15 @@ pub async fn register_deployment(port: u16) {
 // Ingress client helpers
 // ---------------------------------------------------------------------------
 
+fn test_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .expect("build client")
+}
+
 pub async fn submit(session_id: &str, text: &str, idempotency_key: &str) -> SendResponse {
-    let client = reqwest::Client::new();
+    let client = test_client();
     let resp = client
         .post(format!("{INGRESS}/Session/{session_id}/submit/send"))
         .header("idempotency-key", idempotency_key)
@@ -305,7 +384,7 @@ pub async fn submit(session_id: &str, text: &str, idempotency_key: &str) -> Send
 }
 
 pub async fn status(session_id: &str) -> StatusResponse {
-    let client = reqwest::Client::new();
+    let client = test_client();
     let resp = client
         .get(format!("{INGRESS}/Session/{session_id}/status"))
         .send()
@@ -322,7 +401,7 @@ pub async fn status(session_id: &str) -> StatusResponse {
 }
 
 pub async fn events(session_id: &str, since: u64) -> Vec<the_loop_types::AgentEvent> {
-    let client = reqwest::Client::new();
+    let client = test_client();
     let resp = client
         .post(format!("{INGRESS}/Session/{session_id}/events"))
         .header("content-type", "application/json")
@@ -341,6 +420,8 @@ pub async fn events(session_id: &str, since: u64) -> Vec<the_loop_types::AgentEv
 }
 
 /// Poll until terminal status (or timeout).
+/// `Err` carries the last observed status for the failure message.
+#[allow(clippy::result_large_err)]
 pub async fn poll_done(
     session_id: &str,
     timeout: Duration,

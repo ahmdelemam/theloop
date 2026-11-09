@@ -18,6 +18,7 @@ use the_loop_types::{AgentEvent, TaskStatus};
 /// created with a deterministic name (spec §8/§9.4).
 #[tokio::test(flavor = "multi_thread")]
 async fn submit_drives_canned_conversation_to_done() {
+    let _gate = serialize_tests().await;
     let session_id = unique_id("it-basic");
     let (app, llm, backend, _tmp) = build_app(
         vec![text_response("pong")],
@@ -29,7 +30,7 @@ async fn submit_drives_canned_conversation_to_done() {
         4096,
     )
     .await;
-    let _worker = Worker::start(app).await;
+    let _worker = Worker::start_threaded(app).await;
 
     let send = submit(&session_id, "Reply with exactly: pong", &unique_id("ik")).await;
     assert!(
@@ -79,6 +80,7 @@ async fn submit_drives_canned_conversation_to_done() {
 /// return the SAME invocation id (safe CLI retries, spec §9.4).
 #[tokio::test(flavor = "multi_thread")]
 async fn idempotent_send_returns_same_invocation() {
+    let _gate = serialize_tests().await;
     let session_id = unique_id("it-idem");
     // Slow first response keeps the invocation in-flight for the second send.
     let llm =
@@ -122,7 +124,7 @@ async fn idempotent_send_returns_same_invocation() {
         },
     );
     let app = AppState::for_tests(loop_, provider, backend, default_limits(), artifacts);
-    let _worker = Worker::start(app).await;
+    let _worker = Worker::start_threaded(app).await;
 
     let key = unique_id("idem-key");
     let first = submit(&session_id, "hello", &key).await;
@@ -143,6 +145,7 @@ async fn idempotent_send_returns_same_invocation() {
 /// running — progress polling never blocks the run (plan research spike).
 #[tokio::test(flavor = "multi_thread")]
 async fn status_visible_during_run() {
+    let _gate = serialize_tests().await;
     let session_id = unique_id("it-live");
     let script: Vec<serde_json::Value> = (0..15)
         .map(|i| {
@@ -164,7 +167,7 @@ async fn status_visible_during_run() {
         4096,
     )
     .await;
-    let _worker = Worker::start(app).await;
+    let _worker = Worker::start_threaded(app).await;
 
     let send = submit(&session_id, "keep going", &unique_id("ik")).await;
     assert!(!send.invocation_id.is_empty());

@@ -21,6 +21,7 @@ use the_loop_types::TaskStatus;
 /// 25 turns, turns_per_invocation=10 → exactly 3 invocations, one result.
 #[tokio::test(flavor = "multi_thread")]
 async fn segment_yield_and_resume() {
+    let _gate = serialize_tests().await;
     let session_id = unique_id("seg-25");
     let limits = Limits {
         max_turns: 50,
@@ -47,7 +48,7 @@ async fn segment_yield_and_resume() {
         4096,
     )
     .await;
-    let _worker = Worker::start(app.clone()).await;
+    let _worker = Worker::start_threaded(app.clone()).await;
 
     submit(&session_id, "long run", &unique_id("ik")).await;
     let s = poll_done(&session_id, Duration::from_secs(120))
@@ -75,6 +76,7 @@ async fn segment_yield_and_resume() {
 /// first) and reuses the session sandbox.
 #[tokio::test(flavor = "multi_thread")]
 async fn follow_up_preserves_history() {
+    let _gate = serialize_tests().await;
     let session_id = unique_id("followup");
     let (app, llm, backend, _tmp) = build_app(
         vec![
@@ -89,7 +91,7 @@ async fn follow_up_preserves_history() {
         4096,
     )
     .await;
-    let _worker = Worker::start(app).await;
+    let _worker = Worker::start_threaded(app).await;
 
     submit(&session_id, "remember the word banana", &unique_id("ik1")).await;
     let s1 = poll_done(&session_id, Duration::from_secs(60))
