@@ -61,3 +61,58 @@ Phase PRs each carry a "Parent verification" section documenting what was re-che
   `deepseek/deepseek-v4-pro`, fast `deepseek/deepseek-v4-flash`.
 - Sandbox: Docker backend (colima; `DOCKER_HOST=unix://$HOME/.colima/default/docker.sock`)
   for integration tests, local_fs for unit/live-CLI runs.
+
+
+---
+
+## Resume instructions (session handoff)
+
+A new session continues from here. Do this in order:
+
+1. **Load the workflow skill**: `skill_view(name='plan-to-stacked-prs')` — it encodes the
+   whole procedure (one PR per phase, parent verification gate, delegation
+   brief shape, pitfalls). Follow it.
+2. **Read this file + the phase doc** for the next phase in `plans/phase-06-parallel-dag.md`.
+3. **Environment**: repo at `~/Code/theloop`, Rust 1.99.1 via
+   `export PATH="$HOME/.cargo/bin:$PATH"`, Restate 1.6 via
+   `docker compose up -d` (ingress :8080, admin :9070),
+   `export DOCKER_HOST=unix://$HOME/.colima/default/docker.sock`,
+   CommandCode key in `~/.hermes/.env` (`COMMANDCODE_API_KEY`, never print).
+4. **Per phase**: dispatch ONE subagent via delegate_task with a brief shaped
+   like the ones used so far (self-contained: repo state, files to read, hard
+   rules incl. no-DataRobot/determinism/secrets, deliverables mapped to the
+   phase's acceptance criteria, REQUIRED test names, exact verification
+   commands, the restate test-infra conventions, PR requirements, and the
+   `output_schema` `{pr_url, tests_total, verification_notes, deviations}`).
+   The child opens the PR and NEVER merges. Parent then: checkout branch →
+   DR-grep → own gate (build/test/clippy/fmt on a fresh server) → review
+   critical paths vs the phase doc → one acceptance-criterion smoke run →
+   update PR body with a "Parent verification" section → merge
+   (`gh pr merge N --squash` for noisy branches, `--merge` otherwise).
+5. **Mandatory test-infra conventions** (a child WILL reintroduce the old
+   races otherwise — spell them out in every brief): workers on dedicated
+   threads with multi-thread runtimes (`Worker::start_threaded`); tests that
+   register workers hold `serialize_tests().await`; every test HTTP client =
+   `test_client()` (30s); fresh Restate between gate runs
+   (`docker compose down/up`); NEVER trust a child's single green run.
+6. **Known traps already hit** (do not re-debug them): mock-LLM tests don't
+   validate wire shape — keep the env-gated live multi-turn test as the
+   regression net; `#[tokio::test]` runtimes die with each test; CommandCode
+   account has a rolling 5-hour rate limit (a burst of subagent turns can 429
+   mid-phase — the work is usually recoverable from the working tree, as in
+   Phase 5); bash backticks in `git commit -m` get command-substituted — write
+   messages to a file and `commit -F`.
+7. **Remaining phases**: 6 (parallel DAG — dispatched once, child was
+   interrupted during recon, NO branch left, start fresh), 7 MCP, 8
+   production, 9 HITL, 10 GitOps+k3d, 11 memory, 12 evals. Phase docs list
+   exact deliverables + tests; each is its own stacked PR.
+8. **Update this file at the end of every phase** (row status, test count,
+   verification column) and commit it with or right after the phase PR.
+
+## Phase status detail
+
+- Phases 0-5 merged (PRs #2-#7). Phase 1-3 wire/restate defects found and
+  fixed during parent verification are documented in each PR's "Parent
+  verification" section — read those before touching those crates.
+- Phase 6: first attempt interrupted (provider 429) during recon; clean
+  working tree, no branch. Re-dispatch with the phase-06 brief.
