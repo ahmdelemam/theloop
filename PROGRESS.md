@@ -15,7 +15,7 @@ Phase PRs each carry a "Parent verification" section documenting what was re-che
 | 5 | [#5](https://github.com/ahmdelemam/theloop/pull/5) | Phase 3 Restate session | ✅ merged | 94 | crash recovery, segmentation, live E2E `pong` |
 | 6 | [#6](https://github.com/ahmdelemam/theloop/pull/6) | Phase 4 subagents | ✅ merged | 115 | live 7-turn explore run through real gateway |
 | 7 | [#7](https://github.com/ahmdelemam/theloop/pull/7) | Phase 5 planner+judge | ✅ merged | 122 | parent gate green; root cause of recovered-work hang documented (fixture seeding + usage folding) |
-| 8 | — | Phase 6 parallel DAG | ✅ merged | harness lib 29, types 17, restate lib 4, harness integration 23 | waves, worktrees, handoff, artifacts; clippy `-D warnings`. Restate server tests not re-run (no Docker on this machine) |
+| 8 | [#8](https://github.com/ahmdelemam/theloop/pull/8) | Phase 6 parallel DAG | ✅ merged | harness lib 29, types 17, restate lib 4, harness integration 23 | waves, worktrees, handoff, artifacts; clippy `-D warnings`. Restate server tests not re-run (no Docker on this machine) |
 | 9 | — | Phase 7 MCP | ⏳ | — | — |
 | 10 | — | Phase 8 production | ⏳ | — | — |
 | 11 | — | Phase 9 HITL | ⏳ | — | — |
