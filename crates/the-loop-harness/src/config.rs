@@ -199,6 +199,16 @@ fn merge_limits(default: &Limits, loaded: &Limits) -> Limits {
         } else {
             loaded.max_judge_iterations
         },
+        max_parallel_workers: if loaded.max_parallel_workers == 0 {
+            default.max_parallel_workers
+        } else {
+            loaded.max_parallel_workers
+        },
+        handoff_hard_tokens: if loaded.handoff_hard_tokens == 0 {
+            default.handoff_hard_tokens
+        } else {
+            loaded.handoff_hard_tokens
+        },
     }
 }
 

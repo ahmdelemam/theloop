@@ -15,7 +15,7 @@ Phase PRs each carry a "Parent verification" section documenting what was re-che
 | 5 | [#5](https://github.com/ahmdelemam/theloop/pull/5) | Phase 3 Restate session | ✅ merged | 94 | crash recovery, segmentation, live E2E `pong` |
 | 6 | [#6](https://github.com/ahmdelemam/theloop/pull/6) | Phase 4 subagents | ✅ merged | 115 | live 7-turn explore run through real gateway |
 | 7 | [#7](https://github.com/ahmdelemam/theloop/pull/7) | Phase 5 planner+judge | ✅ merged | 122 | parent gate green; root cause of recovered-work hang documented (fixture seeding + usage folding) |
-| 8 | — | Phase 6 parallel DAG | 🔄 in progress | — | — |
+| 8 | — | Phase 6 parallel DAG | ✅ merged | harness lib 29, types 17, restate lib 4, harness integration 23 | waves, worktrees, handoff, artifacts; clippy `-D warnings`. Restate server tests not re-run (no Docker on this machine) |
 | 9 | — | Phase 7 MCP | ⏳ | — | — |
 | 10 | — | Phase 8 production | ⏳ | — | — |
 | 11 | — | Phase 9 HITL | ⏳ | — | — |
@@ -72,7 +72,7 @@ A new session continues from here. Do this in order:
 1. **Load the workflow skill**: `skill_view(name='plan-to-stacked-prs')` — it encodes the
    whole procedure (one PR per phase, parent verification gate, delegation
    brief shape, pitfalls). Follow it.
-2. **Read this file + the phase doc** for the next phase in `plans/phase-06-parallel-dag.md`.
+2. **Read this file + the phase doc** for the next phase in `plans/phase-07-mcp.md`.
 3. **Environment**: repo at `~/Code/theloop`, Rust 1.99.1 via
    `export PATH="$HOME/.cargo/bin:$PATH"`, Restate 1.6 via
    `docker compose up -d` (ingress :8080, admin :9070),
@@ -102,10 +102,9 @@ A new session continues from here. Do this in order:
    mid-phase — the work is usually recoverable from the working tree, as in
    Phase 5); bash backticks in `git commit -m` get command-substituted — write
    messages to a file and `commit -F`.
-7. **Remaining phases**: 6 (parallel DAG — dispatched once, child was
-   interrupted during recon, NO branch left, start fresh), 7 MCP, 8
-   production, 9 HITL, 10 GitOps+k3d, 11 memory, 12 evals. Phase docs list
-   exact deliverables + tests; each is its own stacked PR.
+7. **Remaining phases**: 7 MCP, 8 production, 9 HITL, 10 GitOps+k3d, 11
+   memory, 12 evals. Phase docs list exact deliverables + tests; each is
+   its own PR.
 8. **Update this file at the end of every phase** (row status, test count,
    verification column) and commit it with or right after the phase PR.
 
@@ -114,5 +113,11 @@ A new session continues from here. Do this in order:
 - Phases 0-5 merged (PRs #2-#7). Phase 1-3 wire/restate defects found and
   fixed during parent verification are documented in each PR's "Parent
   verification" section — read those before touching those crates.
-- Phase 6: first attempt interrupted (provider 429) during recon; clean
-  working tree, no branch. Re-dispatch with the phase-06 brief.
+- Phase 6 merged. `PlanExecutor` waves (Kahn, fixed chunks, one retry of
+  failed steps), host git worktrees for parallel writers with a
+  `merge-repair` step on conflict, context stages 4–5 (LLM compaction at
+  85%, handoff reset after 3 compactions or `handoff_hard_tokens`),
+  `ArtifactStore::{write,read,list}`. Stage 6 was already the frozen
+  system prompt plus `load_skill`. Docker sandboxes have no host checkout,
+  so parallel writers there stay on the shared workspace. Restate
+  integration tests were not re-run here (no Docker).

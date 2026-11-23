@@ -27,6 +27,9 @@ pub trait StateKv: Send + Sync {
 
     /// Write a state key (journaled by Restate; sync in the SDK).
     fn set_state<T: Serialize + Send + Sync + 'static>(&self, key: &str, value: T);
+
+    /// Drop a state key (journaled). Used when compaction advances `history_head`.
+    fn clear_state(&self, key: &str);
 }
 
 #[async_trait::async_trait]
@@ -44,6 +47,10 @@ impl<'ctx> StateKv for restate_sdk::prelude::ObjectContext<'ctx> {
 
     fn set_state<T: Serialize + Send + Sync + 'static>(&self, key: &str, value: T) {
         restate_sdk::prelude::ContextWriteState::set(self, key, restate_sdk::prelude::Json(value));
+    }
+
+    fn clear_state(&self, key: &str) {
+        restate_sdk::prelude::ContextWriteState::clear(self, key);
     }
 }
 
@@ -95,6 +102,15 @@ pub fn checkpoint_state<K: StateKv + ?Sized>(
     handle: Option<SandboxHandleWire>,
     cost_usd: f64,
 ) {
+    // A handoff/compaction shortens history. Drop the old window so the
+    // next load starts at `history_head` (phase 6).
+    if *watermark > st.messages.len() {
+        *watermark = 0;
+        for turn in 0..st.history_head {
+            kv.clear_state(&format!("msg:{turn:06}"));
+        }
+    }
+
     // 1. This turn's messages — one key, written once.
     let slice: Vec<Message> = st.messages[*watermark..].to_vec();
     if !slice.is_empty() {
@@ -188,6 +204,10 @@ mod tests {
                 .unwrap()
                 .entry(key.to_string())
                 .or_insert(0) += 1;
+        }
+
+        fn clear_state(&self, key: &str) {
+            self.values.lock().unwrap().remove(key);
         }
     }
 

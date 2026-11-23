@@ -499,6 +499,7 @@ impl ToolRegistry {
             parent_policy: permissions.snapshot(),
             parent_sandbox: ctx.sandbox.clone().into(),
             workspace: def.workspace,
+            workspace_path: None,
         };
         let report = match rt.spawn_subagent(handoff).await {
             Ok(report) => report,

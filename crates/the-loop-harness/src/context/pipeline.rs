@@ -4,20 +4,29 @@
 use std::sync::Arc;
 
 use the_loop_llm::{ModelCaps, ModelRequest, ToolChoice};
-use the_loop_types::ContentBlock;
+use the_loop_types::{ContentBlock, Message};
 
 use crate::artifacts::ArtifactStore;
 use crate::config::AgentProfile;
 use crate::context::budget::TokenBudget;
 use crate::context::compact::clear_tool_results;
+use crate::context::handoff::{apply_compaction, apply_handoff, parse_handoff};
 use crate::error::HarnessError;
+use crate::hooks::HookRegistry;
 use crate::limits::Limits;
+use crate::runtime::AgentRuntime;
 use crate::state::LoopState;
 use crate::tools::registry::ToolRegistry;
 
 /// Fraction of the usable window at which stage 2 (clearing) kicks in
 /// (phase-02 plan stage 1 thresholds).
 pub const CLEAR_THRESHOLD: f64 = 0.60;
+
+/// Stage 4: LLM compaction (spec §6.2).
+pub const COMPACT_THRESHOLD: f64 = 0.85;
+
+/// Stage 5: handoff reset after this many compactions in one session.
+pub const HANDOFF_AFTER_COMPACTIONS: u32 = 3;
 
 /// Base per-turn output budget; doubled once on truncation retry, capped by
 /// model caps (spec §4 MaxTokens row).
@@ -62,6 +71,93 @@ impl ContextPipeline {
 
     pub fn budget(&self) -> &TokenBudget {
         &self.budget
+    }
+
+    /// Stages 4–5. One action per turn: handoff wins over another compaction.
+    /// No-op while the estimate stays under both thresholds.
+    pub async fn maybe_shrink<R: AgentRuntime>(
+        &self,
+        rt: &R,
+        st: &mut LoopState,
+        hooks: &HookRegistry,
+        agent: &AgentProfile,
+    ) -> Result<(), HarnessError> {
+        if st.messages.len() <= 1 {
+            return Ok(());
+        }
+        let used = self.budget.current_tokens(st);
+        let handoff = st.compaction_count >= HANDOFF_AFTER_COMPACTIONS
+            || used > self.limits.handoff_hard_tokens;
+        let compact = used >= ((self.budget.window().max(1) as f64) * COMPACT_THRESHOLD) as u64;
+        if handoff {
+            self.handoff_reset(rt, st, hooks, agent).await
+        } else if compact {
+            self.compact(rt, st, hooks, agent).await
+        } else {
+            Ok(())
+        }
+    }
+
+    async fn compact<R: AgentRuntime>(
+        &self,
+        rt: &R,
+        st: &mut LoopState,
+        hooks: &HookRegistry,
+        agent: &AgentProfile,
+    ) -> Result<(), HarnessError> {
+        hooks.on_pre_compact(st).await?;
+        let req = ModelRequest::new(
+            &agent.model_id,
+            "Summarize the conversation so work can continue. Use the sections \
+             Goal & constraints, Decisions made, Files touched, Current state, \
+             Open problems, Next steps.",
+        )
+        .with_messages(vec![Message::user(history_text(st))])
+        .with_max_output_tokens(BASE_OUTPUT_TOKENS.min(agent.max_output_tokens));
+        let resp = rt.llm(&format!("compact.turn.{}", st.turn), req).await?;
+        st.usage.add(&resp.usage);
+        let summary = resp.message.text().unwrap_or("").trim().to_string();
+        if summary.is_empty() {
+            return Ok(());
+        }
+        apply_compaction(st, &summary);
+        let _ = self
+            .artifacts
+            .write(&st.session_id, "compaction.md", summary.as_bytes())?;
+        st.artifact_refs.push(the_loop_types::ArtifactRef {
+            path: "compaction.md".to_string(),
+            description: "LLM compaction summary".to_string(),
+        });
+        Ok(())
+    }
+
+    async fn handoff_reset<R: AgentRuntime>(
+        &self,
+        rt: &R,
+        st: &mut LoopState,
+        hooks: &HookRegistry,
+        agent: &AgentProfile,
+    ) -> Result<(), HarnessError> {
+        hooks.on_pre_compact(st).await?;
+        let req = ModelRequest::new(
+            &agent.model_id,
+            "Reply with one JSON object only, keys: goal, decisions, \
+             files_touched, current_state, open_problems, next_steps, \
+             todos (array of {text, status}).",
+        )
+        .with_messages(vec![Message::user(history_text(st))])
+        .with_max_output_tokens(BASE_OUTPUT_TOKENS.min(agent.max_output_tokens));
+        let resp = rt.llm(&format!("handoff.turn.{}", st.turn), req).await?;
+        st.usage.add(&resp.usage);
+        let text = resp.message.text().unwrap_or("").to_string();
+        let handoff = parse_handoff(&text, st);
+        let body = serde_json::to_vec(&handoff).map_err(|e| HarnessError::Serde(e.to_string()))?;
+        let artifact = self
+            .artifacts
+            .write(&st.session_id, "handoff.json", &body)?;
+        st.artifact_refs.push(artifact);
+        apply_handoff(st, &handoff);
+        Ok(())
     }
 
     /// Stage 1 + 2 + 3, then the request (spec §6.1). Deterministic: the
@@ -165,7 +261,10 @@ impl ContextPipeline {
         } else {
             format!("turn {}: tools [{tools_this_turn}]", st.turn)
         };
-        self.artifacts.append_scratchpad(&st.session_id, &line)
+        self.artifacts.append_scratchpad(&st.session_id, &line)?;
+        let todos = serde_json::to_vec(&st.todos).unwrap_or_default();
+        self.artifacts.write(&st.session_id, "todos.json", &todos)?;
+        Ok(())
     }
 
     /// Stage 3b: `<system-reminder>` block for the newest message — todos,
@@ -205,5 +304,21 @@ impl ContextPipeline {
         ));
         out.push_str("</system-reminder>");
         out
+    }
+}
+
+fn history_text(st: &LoopState) -> String {
+    let mut parts = Vec::new();
+    for msg in &st.messages {
+        let body = msg.text().unwrap_or("");
+        parts.push(format!("{:?}: {body}", msg.role));
+    }
+    let joined = parts.join("\n");
+    const CAP: usize = 80_000;
+    let count = joined.chars().count();
+    if count > CAP {
+        joined.chars().skip(count - CAP).collect()
+    } else {
+        joined
     }
 }

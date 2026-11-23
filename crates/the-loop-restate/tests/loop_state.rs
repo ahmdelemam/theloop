@@ -52,6 +52,10 @@ impl StateKv for MockKv {
             .entry(key.to_string())
             .or_insert(0) += 1;
     }
+
+    fn clear_state(&self, key: &str) {
+        self.values.lock().unwrap().remove(key);
+    }
 }
 
 fn state(turn: u32, session: &str) -> LoopState {

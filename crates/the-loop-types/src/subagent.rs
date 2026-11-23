@@ -89,6 +89,10 @@ pub struct SubagentHandoff {
     pub parent_sandbox: SandboxHandleWire,
     /// Workspace mode resolved from the agent definition.
     pub workspace: WorkspaceMode,
+    /// Host path of an isolated git worktree (phase 6). `None` keeps the
+    /// worker's default sandbox workspace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_path: Option<String>,
 }
 
 /// What the child sends back (phase-04 plan §types). Failed/Incomplete are
@@ -111,6 +115,22 @@ pub struct SubagentReport {
 }
 
 impl SubagentReport {
+    /// A failed step report that keeps the wave going (phase 6): the parent
+    /// retries this id and preserves every sibling result.
+    pub fn failed(step_id: &str, agent_type: &str, err: impl std::fmt::Display) -> Self {
+        let detail = err.to_string();
+        Self {
+            subagent_id: step_id.to_string(),
+            agent_type: agent_type.to_string(),
+            status: SubagentStatus::Failed,
+            summary: format!("step `{step_id}` failed: {detail}"),
+            artifacts: Vec::new(),
+            files_changed: Vec::new(),
+            usage: Usage::default(),
+            error: Some(detail),
+        }
+    }
+
     /// Render as the parent's `spawn_subagent` tool result text
     /// (phase-04 plan §spawn_subagent: "status: ...\nfiles_changed: ...").
     pub fn render_tool_result(&self) -> String {
@@ -175,6 +195,7 @@ mod tests {
                 workspace: "/tmp/ws".into(),
             },
             workspace: WorkspaceMode::SharedReadOnly,
+            workspace_path: None,
         };
         let report = SubagentReport {
             subagent_id: "child-9".into(),

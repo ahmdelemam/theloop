@@ -24,6 +24,12 @@ pub struct Limits {
     /// Max Judge `Revise` verdicts (or check-failure replans) before the
     /// orchestrated run fails (phase-05 plan §guardrail, default 3).
     pub max_judge_iterations: u32,
+    /// Concurrent plan steps in one wave (phase 6). Fixed chunks, not a
+    /// sliding window, so replay stays deterministic.
+    pub max_parallel_workers: usize,
+    /// Token estimate above which the loop writes a handoff and resets
+    /// history (spec §6.2, phase 6).
+    pub handoff_hard_tokens: u64,
 }
 
 impl Default for Limits {
@@ -40,6 +46,8 @@ impl Default for Limits {
             doom_loop_stop: 5,
             max_spawn_depth: 1,
             max_judge_iterations: 3,
+            max_parallel_workers: 4,
+            handoff_hard_tokens: 200_000,
         }
     }
 }

@@ -93,9 +93,16 @@ pub struct LoopStateHeader {
     pub status: TaskStatus,
     /// Turns completed so far (next step name is `llm.turn.{turn}`).
     pub turn: u32,
-    /// First live turn after compaction; older `msg:*` keys are cleared
-    /// (Phase 8). Always 0 today.
+    /// First live turn after compaction or a handoff reset. Older `msg:*`
+    /// keys are cleared when this advances.
     pub history_head: u32,
+    /// How many LLM compactions this session has done. Three triggers a
+    /// handoff reset (spec §6.2).
+    #[serde(default)]
+    pub compaction_count: u32,
+    /// Paths written under `artifacts/{session}/` (large bodies stay on disk).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artifact_refs: Vec<crate::subagent::ArtifactRef>,
     pub usage: Usage,
     pub cost_usd: f64,
     /// Journaled session start time — never `Utc::now()` in handler paths.
@@ -295,6 +302,8 @@ mod tests {
             event_seq: 42,
             agent_id: Some("main".into()),
             model_alias: Some("main".into()),
+            compaction_count: 0,
+            artifact_refs: Vec::new(),
         };
         let json = serde_json::to_string(&h).unwrap();
         let back: LoopStateHeader = serde_json::from_str(&json).unwrap();

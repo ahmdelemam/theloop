@@ -1,8 +1,9 @@
 //! Orchestrated mode (phase-05 plan §Session flow): the durable pipeline
 //! behind `--mode orchestrated` and `escalate_to_plan`.
 //!
-//! Flow per attempt: `Planner.plan` → execute steps SEQUENTIALLY via
-//! `Worker.execute` (waves land in Phase 6) → synthesis (journaled LLM) →
+//! Flow per attempt: `Planner.plan` → execute steps in topological waves via
+//! `Worker.execute` (phase 6: concurrent within a wave, capped) → synthesis
+//! (journaled LLM) →
 //! deterministic checks in the sandbox → `Judge.evaluate(evidence)`.
 //!
 //! Verification order (phase-05 plan): **deterministic checks FIRST, then
@@ -16,23 +17,28 @@
 //! journaled `ctx.run` steps (spec §5.1, hard rule 3).
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use restate_sdk::prelude::*;
-use the_loop_harness::AgentRuntime;
+use the_loop_harness::{
+    AgentRuntime, MergeStatus, add_worktree, chunk_steps, commit_worktree, ensure_base_commit,
+    merge_branch, repair_step, topological_waves, workspace_for,
+};
 use the_loop_llm::ModelRequest;
 use the_loop_sandbox::{ExecSpec, SandboxHandle};
 use the_loop_types::{
-    Budget, CheckResult, JudgeRequest, JudgeVerdict, Message, ModelResponse, PlanRequest,
-    SandboxHandleWire, SubagentHandoff, SubagentReport, TaskPlan, TaskStatus, Usage,
-    execution_order,
+    ArtifactRef, Budget, CheckResult, JudgeRequest, JudgeVerdict, Message, ModelResponse,
+    PlanRequest, PlanStep, SandboxHandleWire, SubagentHandoff, SubagentReport, TaskPlan,
+    TaskStatus, Usage, WorkspaceMode,
 };
 
 use crate::app::AppState;
 use crate::judge::JudgeClient;
 use crate::planner::{PlannerClient, resolve_role_model};
 use crate::runtime::{RestateRuntime, llm_to_handler};
+use crate::store::StateKv;
 use crate::worker::WorkerClient;
 
 /// The session sandbox as wire data (worker handoffs, judge request).
@@ -70,60 +76,9 @@ pub async fn run_orchestrated(
             .await?;
         let plan = plan.into_inner();
 
-        // 2. Execute steps SEQUENTIALLY in dependency order (waves = Phase 6).
-        let ordered = execution_order(&plan).map_err(TerminalError::new)?;
-        let mut results: BTreeMap<String, SubagentReport> = BTreeMap::new();
-        for step in &ordered {
-            let (workspace, budget) = {
-                let agents = app.agents.lock().expect("agents lock poisoned");
-                let def = agents.definition(&step.agent_type).ok_or_else(|| {
-                    HandlerError::from(TerminalError::new(format!(
-                        "unknown agent type `{}`",
-                        step.agent_type
-                    )))
-                })?;
-                let cost_so_far = rt.loop_().agent.price.cost_usd(
-                    st.usage.input_tokens,
-                    st.usage.cached_input_tokens,
-                    st.usage.output_tokens,
-                );
-                (
-                    def.workspace,
-                    Budget {
-                        turns: app.limits.max_turns.saturating_sub(st.turn),
-                        max_total_tokens: app
-                            .limits
-                            .max_total_tokens
-                            .saturating_sub(st.total_tokens()),
-                        max_cost_usd: (app.limits.max_cost_usd - cost_so_far).max(0.0),
-                    },
-                )
-            };
-            let handoff = SubagentHandoff {
-                parent_session_id: st.session_id.clone(),
-                subagent_id: rt.uuid().to_string(),
-                agent_type: step.agent_type.clone(),
-                task: step.description.clone(),
-                context_summary: format!(
-                    "Goal: {goal}\n\nPrior feedback:\n{}",
-                    context.as_deref().unwrap_or("(none)")
-                ),
-                artifacts: Vec::new(),
-                depth: 1,
-                budget_remaining: budget,
-                parent_policy: rt.loop_().permissions.snapshot(),
-                parent_sandbox: session_sandbox(rt)?,
-                workspace,
-            };
-            let report: Json<SubagentReport> = ctx
-                .service_client::<WorkerClient>()
-                .execute(Json(handoff))
-                .call()
-                .await?;
-            let report = report.into_inner();
-            st.usage.add(&report.usage); // workers draw from the session budget
-            results.insert(step.id.clone(), report);
-        }
+        // 2. Execute steps in dependency waves. A failed worker becomes a
+        // failed report (siblings are kept) and that step is retried once.
+        let results = execute_plan(ctx, app, st, rt, &goal, &context, &plan, revisions).await?;
 
         // 3. Synthesis (journaled LLM step).
         let (synthesis, synthesis_usage) = synthesize(ctx, app, &goal, &results).await?;
@@ -195,6 +150,358 @@ pub async fn run_orchestrated(
             }
         }
     }
+}
+
+/// Host checkout for git worktrees. Docker sandboxes live in a volume
+/// (`/workspace` is not a host directory), so they keep the shared checkout.
+fn host_workspace(rt: &RestateRuntime<'_, '_>) -> Option<PathBuf> {
+    let handle = rt.sandbox()?;
+    let path = PathBuf::from(&handle.workspace);
+    path.is_dir().then_some(path)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn step_handoff(
+    app: &AppState,
+    st: &the_loop_harness::LoopState,
+    rt: &RestateRuntime<'_, '_>,
+    goal: &str,
+    context: &Option<String>,
+    step: &PlanStep,
+    mode: WorkspaceMode,
+    workspace_path: Option<String>,
+) -> Result<SubagentHandoff, HandlerError> {
+    let budget = {
+        let agents = app.agents.lock().expect("agents lock poisoned");
+        if agents.definition(&step.agent_type).is_none() {
+            return Err(
+                TerminalError::new(format!("unknown agent type `{}`", step.agent_type)).into(),
+            );
+        }
+        let cost_so_far = rt.loop_().agent.price.cost_usd(
+            st.usage.input_tokens,
+            st.usage.cached_input_tokens,
+            st.usage.output_tokens,
+        );
+        Budget {
+            turns: app.limits.max_turns.saturating_sub(st.turn),
+            max_total_tokens: app
+                .limits
+                .max_total_tokens
+                .saturating_sub(st.total_tokens()),
+            max_cost_usd: (app.limits.max_cost_usd - cost_so_far).max(0.0),
+        }
+    };
+    Ok(SubagentHandoff {
+        parent_session_id: st.session_id.clone(),
+        subagent_id: rt.uuid().to_string(),
+        agent_type: step.agent_type.clone(),
+        task: step.description.clone(),
+        context_summary: format!(
+            "Goal: {goal}\n\nPrior feedback:\n{}",
+            context.as_deref().unwrap_or("(none)")
+        ),
+        artifacts: Vec::new(),
+        depth: 1,
+        budget_remaining: budget,
+        parent_policy: rt.loop_().permissions.snapshot(),
+        parent_sandbox: session_sandbox(rt)?,
+        workspace: mode,
+        workspace_path,
+    })
+}
+
+async fn prepare_worktrees(
+    ctx: &ObjectContext<'_>,
+    app: &Arc<AppState>,
+    attempt: u32,
+    wave_idx: usize,
+    workspace: PathBuf,
+    wave: &[PlanStep],
+) -> Result<BTreeMap<String, String>, HandlerError> {
+    let writers: Vec<String> = wave
+        .iter()
+        .filter(|step| step.writes)
+        .map(|step| step.id.clone())
+        .collect();
+    let retry = app.sandbox_retry.clone();
+    let paths: Json<BTreeMap<String, String>> = ctx
+        .run(move || {
+            let workspace = workspace.clone();
+            let writers = writers.clone();
+            async move {
+                ensure_base_commit(&workspace).map_err(|e| {
+                    HandlerError::from(TerminalError::new(format!("git base commit: {e}")))
+                })?;
+                let mut paths = BTreeMap::new();
+                for id in writers {
+                    let path = add_worktree(&workspace, &id).map_err(|e| {
+                        HandlerError::from(TerminalError::new(format!("git worktree `{id}`: {e}")))
+                    })?;
+                    paths.insert(id, path.display().to_string());
+                }
+                Ok(Json(paths))
+            }
+        })
+        .name(format!("wave.{attempt}.{wave_idx}.worktrees"))
+        .retry_policy(retry)
+        .await?;
+    Ok(paths.into_inner())
+}
+
+async fn merge_worktrees(
+    ctx: &ObjectContext<'_>,
+    app: &Arc<AppState>,
+    attempt: u32,
+    wave_idx: usize,
+    workspace: PathBuf,
+    worktrees: BTreeMap<String, String>,
+    order: Vec<String>,
+) -> Result<Option<String>, HandlerError> {
+    let retry = app.sandbox_retry.clone();
+    let conflict: Json<Option<String>> = ctx
+        .run(move || {
+            let workspace = workspace.clone();
+            let worktrees = worktrees.clone();
+            let order = order.clone();
+            async move {
+                for id in order {
+                    if let Some(path) = worktrees.get(&id) {
+                        commit_worktree(std::path::Path::new(path), &id).map_err(|e| {
+                            HandlerError::from(TerminalError::new(format!(
+                                "git commit `{id}`: {e}"
+                            )))
+                        })?;
+                    }
+                    match merge_branch(&workspace, &id).map_err(|e| {
+                        HandlerError::from(TerminalError::new(format!("git merge `{id}`: {e}")))
+                    })? {
+                        MergeStatus::Clean => {}
+                        MergeStatus::Conflict => return Ok(Json(Some(id))),
+                    }
+                }
+                Ok(Json(None))
+            }
+        })
+        .name(format!("wave.{attempt}.{wave_idx}.merge"))
+        .retry_policy(retry)
+        .await?;
+    Ok(conflict.into_inner())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_chunk(
+    ctx: &ObjectContext<'_>,
+    app: &AppState,
+    st: &the_loop_harness::LoopState,
+    rt: &RestateRuntime<'_, '_>,
+    goal: &str,
+    context: &Option<String>,
+    chunk: &[PlanStep],
+    use_worktrees: bool,
+    worktrees: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, SubagentReport>, HandlerError> {
+    let mut handles = Vec::with_capacity(chunk.len());
+    for step in chunk {
+        let mode = workspace_for(step, use_worktrees);
+        let workspace_path = worktrees.get(&step.id).cloned();
+        let handoff = step_handoff(app, st, rt, goal, context, step, mode, workspace_path)?;
+        let call = ctx
+            .service_client::<WorkerClient>()
+            .execute(Json(handoff))
+            .call();
+        handles.push((step.id.clone(), step.agent_type.clone(), call));
+    }
+    let mut results = BTreeMap::new();
+    for (id, agent, call) in handles {
+        let report = match call.await {
+            Ok(Json(report)) => report,
+            Err(err) => SubagentReport::failed(&id, &agent, err),
+        };
+        results.insert(id, report);
+    }
+    Ok(results)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_wave(
+    ctx: &ObjectContext<'_>,
+    app: &AppState,
+    st: &the_loop_harness::LoopState,
+    rt: &RestateRuntime<'_, '_>,
+    goal: &str,
+    context: &Option<String>,
+    wave: &[PlanStep],
+    max_parallel: usize,
+    use_worktrees: bool,
+    worktrees: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, SubagentReport>, HandlerError> {
+    let mut results = BTreeMap::new();
+    for chunk in chunk_steps(wave, max_parallel) {
+        results.extend(
+            dispatch_chunk(
+                ctx,
+                app,
+                st,
+                rt,
+                goal,
+                context,
+                &chunk,
+                use_worktrees,
+                worktrees,
+            )
+            .await?,
+        );
+    }
+    let failed: Vec<PlanStep> = wave
+        .iter()
+        .filter(|step| {
+            results
+                .get(&step.id)
+                .map(|report| report.status == the_loop_types::SubagentStatus::Failed)
+                .unwrap_or(false)
+        })
+        .cloned()
+        .collect();
+    if !failed.is_empty() {
+        for chunk in chunk_steps(&failed, max_parallel) {
+            results.extend(
+                dispatch_chunk(
+                    ctx,
+                    app,
+                    st,
+                    rt,
+                    goal,
+                    context,
+                    &chunk,
+                    use_worktrees,
+                    worktrees,
+                )
+                .await?,
+            );
+        }
+    }
+    Ok(results)
+}
+
+async fn record_step(
+    ctx: &ObjectContext<'_>,
+    app: &Arc<AppState>,
+    st: &mut the_loop_harness::LoopState,
+    attempt: u32,
+    wave_idx: usize,
+    id: &str,
+    report: SubagentReport,
+) -> Result<(), HandlerError> {
+    st.usage.add(&report.usage);
+    ctx.set_state(&format!("step:{id}"), report.clone());
+    let path = format!("reports/{id}.md");
+    let body = report.summary.clone();
+    let artifacts = app.artifacts.clone();
+    let session = st.session_id.clone();
+    let retry = app.tool_retry.clone();
+    let path_for_run = path.clone();
+    let _: Json<()> = ctx
+        .run(move || {
+            let artifacts = artifacts.clone();
+            let session = session.clone();
+            let path_for_run = path_for_run.clone();
+            let body = body.clone();
+            async move {
+                artifacts
+                    .write(&session, &path_for_run, body.as_bytes())
+                    .map(|_| Json(()))
+                    .map_err(|e| HandlerError::from(TerminalError::new(e.to_string())))
+            }
+        })
+        .name(format!("artifact.report.{attempt}.{wave_idx}.{id}"))
+        .retry_policy(retry)
+        .await?;
+    st.artifact_refs.push(ArtifactRef {
+        path,
+        description: format!("report {id}"),
+    });
+    ctx.set_state("artifacts", st.artifact_refs.clone());
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_plan(
+    ctx: &ObjectContext<'_>,
+    app: &Arc<AppState>,
+    st: &mut the_loop_harness::LoopState,
+    rt: &RestateRuntime<'_, '_>,
+    goal: &str,
+    context: &Option<String>,
+    plan: &TaskPlan,
+    attempt: u32,
+) -> Result<BTreeMap<String, SubagentReport>, HandlerError> {
+    let waves = topological_waves(plan)
+        .map_err(|e| HandlerError::from(TerminalError::new(e.to_string())))?;
+    let max_parallel = app.limits.max_parallel_workers.max(1);
+    let mut all_results: BTreeMap<String, SubagentReport> = BTreeMap::new();
+
+    for (wave_idx, wave) in waves.iter().enumerate() {
+        let parallel_writers = wave.iter().filter(|step| step.writes).count() > 1;
+        let host = host_workspace(rt);
+        let use_worktrees = parallel_writers && host.is_some();
+        let worktrees = if use_worktrees {
+            prepare_worktrees(ctx, app, attempt, wave_idx, host.clone().unwrap(), wave).await?
+        } else {
+            BTreeMap::new()
+        };
+
+        let wave_results = dispatch_wave(
+            ctx,
+            app,
+            st,
+            rt,
+            goal,
+            context,
+            wave,
+            max_parallel,
+            use_worktrees,
+            &worktrees,
+        )
+        .await?;
+
+        if use_worktrees {
+            let order: Vec<String> = wave
+                .iter()
+                .filter(|step| step.writes)
+                .map(|step| step.id.clone())
+                .collect();
+            if let Some(conflicted) =
+                merge_worktrees(ctx, app, attempt, wave_idx, host.unwrap(), worktrees, order)
+                    .await?
+            {
+                let repair = repair_step(&conflicted);
+                let repaired = dispatch_wave(
+                    ctx,
+                    app,
+                    st,
+                    rt,
+                    goal,
+                    context,
+                    std::slice::from_ref(&repair),
+                    1,
+                    false,
+                    &BTreeMap::new(),
+                )
+                .await?;
+                for (id, report) in repaired {
+                    all_results.insert(id.clone(), report.clone());
+                    record_step(ctx, app, st, attempt, wave_idx, &id, report).await?;
+                }
+            }
+        }
+
+        for (id, report) in wave_results {
+            all_results.insert(id.clone(), report.clone());
+            record_step(ctx, app, st, attempt, wave_idx, &id, report).await?;
+        }
+    }
+    Ok(all_results)
 }
 
 fn ordinal_suffix(n: u32) -> &'static str {

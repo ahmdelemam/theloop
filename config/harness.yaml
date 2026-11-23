@@ -9,3 +9,5 @@ limits:
   max_stop_hook_retries: 3
   doom_loop_warn: 3
   doom_loop_stop: 5
+  max_parallel_workers: 4
+  handoff_hard_tokens: 200000

@@ -6,7 +6,8 @@
 # - `tools.allow` is the child's explicit allowlist (never "all tools").
 # - `tools.deny` wins over allow; every subagent denies `spawn_subagent`
 #   (v1 recursion policy: only the main session agent may spawn).
-# - `workspace`: shared_read_only | shared (isolated lands in Phase 6).
+# - `workspace`: shared_read_only | shared | isolated.
+#   Parallel writing plan steps override this to isolated worktrees (phase 6).
 agents:
   main:
     model: main             # alias from config/models.yaml

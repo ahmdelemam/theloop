@@ -283,6 +283,9 @@ impl AgentRuntime for RestateRuntime<'_, '_> {
         };
         let mut watermark = self.watermark.lock().expect("watermark lock poisoned");
         let mut ring = self.ring.lock().expect("ring lock poisoned");
+        if *watermark > st.messages.len() {
+            *watermark = 0;
+        }
         let wrote_messages = !st.messages[*watermark..].is_empty();
         checkpoint_state(
             self.ctx,

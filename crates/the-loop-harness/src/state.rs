@@ -212,6 +212,12 @@ pub struct LoopState {
     /// settles. Invocation-scoped in v1 (not persisted in the header — an
     /// escalated run completes within one invocation).
     pub orchestrate: bool,
+    /// First live turn after compaction or a handoff reset.
+    pub history_head: u32,
+    /// LLM compactions in this session (spec §6.2). Reset by a handoff.
+    pub compaction_count: u32,
+    /// Artifact paths for this session (bodies live on disk).
+    pub artifact_refs: Vec<the_loop_types::ArtifactRef>,
 }
 
 impl LoopState {
@@ -243,7 +249,21 @@ impl LoopState {
             model_alias: None,
             depth: 0,
             orchestrate: false,
+            history_head: 0,
+            compaction_count: 0,
+            artifact_refs: Vec::new(),
         }
+    }
+
+    /// Replace conversation history and drop the durable window back to
+    /// `turn` (phase 6 handoff / compaction). The caller bumps
+    /// `compaction_count` when this is a summary, not a handoff.
+    pub fn replace_history(&mut self, messages: Vec<Message>) {
+        self.history_head = self.turn;
+        self.messages = messages;
+        self.message_turn = vec![self.turn; self.messages.len()];
+        self.last_call_len = 0;
+        self.last_input_tokens = 0;
     }
 
     /// Fresh state for a subagent invocation (phase-04 plan §execute): the
@@ -278,7 +298,9 @@ impl LoopState {
         LoopStateHeader {
             status: self.status,
             turn: self.turn,
-            history_head: 0,
+            history_head: self.history_head,
+            compaction_count: self.compaction_count,
+            artifact_refs: self.artifact_refs.clone(),
             usage: self.usage,
             cost_usd,
             started_at: Some(self.started_at),
@@ -298,6 +320,9 @@ impl LoopState {
     pub fn apply_header(&mut self, h: &LoopStateHeader) {
         self.status = h.status;
         self.turn = h.turn;
+        self.history_head = h.history_head;
+        self.compaction_count = h.compaction_count;
+        self.artifact_refs = h.artifact_refs.clone();
         self.usage = h.usage;
         self.todos = h.todos.iter().map(Into::into).collect();
         self.final_answer = h.final_answer.clone();

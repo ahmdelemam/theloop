@@ -248,6 +248,9 @@ impl QueryLoop {
             }
 
             rt.emit(AgentEvent::TurnStarted { turn: st.turn });
+            self.context
+                .maybe_shrink(rt, st, &self.hooks, &self.agent)
+                .await?;
             let req = self.context.prepare(st, &self.registry, &self.agent)?;
             let resp = rt.llm(&format!("llm.turn.{}", st.turn), req).await?;
             st.usage.add(&resp.usage);

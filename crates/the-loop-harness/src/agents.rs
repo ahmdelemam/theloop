@@ -130,13 +130,6 @@ impl AgentConfig {
             })?;
             let report_max_tokens = entry.report_max_tokens.unwrap_or(DEFAULT_REPORT_MAX_TOKENS);
             let workspace = entry.workspace.unwrap_or_default();
-            if workspace == WorkspaceMode::Isolated {
-                // Phase 6 merge-back is not implemented yet; refuse at load so
-                // nobody depends on a half-built mode by accident.
-                return Err(HarnessError::Config(format!(
-                    "agent `{name}`: `isolated` workspace lands in Phase 6 (use shared/shared_read_only)"
-                )));
-            }
             agents.insert(
                 name.clone(),
                 AgentDefinition {
@@ -311,13 +304,16 @@ agents:
     }
 
     #[test]
-    fn rejects_isolated_workspace_in_v1() {
-        let err = AgentConfig::from_yaml(
+    fn loads_isolated_workspace() {
+        let cfg = AgentConfig::from_yaml(
             "agents:\n  x:\n    description: d\n    model: fast\n    \
              system_prompt_file: p.md\n    workspace: isolated\n    max_turns: 5\n",
         )
-        .unwrap_err();
-        assert!(err.to_string().contains("Phase 6"));
+        .unwrap();
+        assert_eq!(
+            cfg.definition("x").unwrap().workspace,
+            WorkspaceMode::Isolated
+        );
     }
 
     #[test]

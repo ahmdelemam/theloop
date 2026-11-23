@@ -145,11 +145,16 @@ async fn ensure_isolated_sandbox(
     loop_: &QueryLoop,
     handoff: &SubagentHandoff,
 ) -> Result<SandboxHandle, HandlerError> {
+    let workspace_mount = handoff
+        .workspace_path
+        .as_ref()
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| loop_.sandbox.workspace_mount.clone());
     let opts = SandboxCreateOptions {
         session_id: handoff.subagent_id.clone(),
         agent_id: Some(handoff.agent_type.clone()),
         image: loop_.sandbox.image.clone(),
-        workspace_mount: loop_.sandbox.workspace_mount.clone(),
+        workspace_mount,
         env: std::collections::BTreeMap::new(),
         network: loop_.sandbox.network,
         memory_limit_mb: loop_.sandbox.memory_limit_mb,

@@ -1,15 +1,17 @@
-//! Context pipeline stages 1–3 (phase-02 plan; spec §6).
+//! Context pipeline (spec §6).
 //!
-//! Stage 1: budget check (provider usage + chars/4 delta estimate).
-//! Stage 2: tool-result clearing (microcompact) — stubs in batches.
-//! Stage 3: scratchpad flush + tail reminder on the newest message (never
-//! the system prompt — that stays byte-stable across turns).
-//!
-//! LLM compaction (Phase 6) is deliberately absent.
+//! Stages 1–3 run inside [`ContextPipeline::prepare`] (phase 2): budget
+//! check, tool-result clearing, scratchpad flush + tail reminder.
+//! Stages 4–5 run in [`ContextPipeline::maybe_shrink`] before `prepare`
+//! (phase 6): LLM compaction at 85%, handoff reset after three compactions
+//! or the hard token limit. Stage 6 is the frozen system prompt (skills
+//! index only) plus `load_skill` — bodies are never copied into the prompt.
 
 pub mod budget;
 pub mod compact;
+pub mod handoff;
 pub mod pipeline;
 
 pub use budget::TokenBudget;
+pub use handoff::{ContextHandoff, apply_handoff};
 pub use pipeline::ContextPipeline;

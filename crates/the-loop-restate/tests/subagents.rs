@@ -150,6 +150,7 @@ fn test_handoff(agent_type: &str, depth: u32) -> SubagentHandoff {
             workspace: "/tmp/ws".to_string(),
         },
         workspace: WorkspaceMode::SharedReadOnly,
+        workspace_path: None,
     }
 }
 
