@@ -33,6 +33,8 @@ pub struct Limits {
     /// Sessions this worker will run at once (phase 8). Further submits
     /// are rejected.
     pub max_concurrent_sessions: usize,
+    /// How long `await_approval` waits before rejecting (phase 9). Default 24h.
+    pub approval_timeout_secs: u64,
 }
 
 impl Default for Limits {
@@ -52,6 +54,7 @@ impl Default for Limits {
             max_parallel_workers: 4,
             handoff_hard_tokens: 200_000,
             max_concurrent_sessions: 32,
+            approval_timeout_secs: 86_400,
         }
     }
 }

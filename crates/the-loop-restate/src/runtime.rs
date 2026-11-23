@@ -4,13 +4,15 @@
 //! rules); time and UUIDs come from journaled sources, never wall-clock
 //! randomness (spec §8).
 
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use restate_sdk::prelude::{
-    ContextClient, ContextReadState, ContextSideEffects, Json, ObjectContext, RunFuture,
-    RunRetryPolicy,
+    ContextClient, ContextReadState, ContextSideEffects, ContextTimers, Json, ObjectContext,
+    RunFuture, RunRetryPolicy,
 };
 use the_loop_harness::{
     AgentRuntime, ApprovalDecision, ApprovalRequest, HarnessError, LoopState, QueryLoop,
@@ -18,7 +20,10 @@ use the_loop_harness::{
 };
 use the_loop_llm::{LlmError, LlmErrorKind, ModelRequest};
 use the_loop_sandbox::{SandboxBackend, SandboxError, SandboxHandle};
-use the_loop_types::{AgentEvent, EventRing, ModelResponse, SandboxHandleWire};
+use the_loop_types::{
+    AgentEvent, ApprovalResolution, EventRing, LoopStateHeader, ModelResponse, PendingApprovalWire,
+    SandboxHandleWire, TaskStatus,
+};
 use uuid::Uuid;
 
 use crate::app::AppState;
@@ -45,6 +50,9 @@ pub struct RestateRuntime<'a, 'ctx> {
     /// Journaled random seed (`ctx.random_seed`) + counter → deterministic UUIDs.
     uuid_seed: u64,
     uuid_counter: AtomicU64,
+    /// Tool names granted by an "always allow" approval in this invocation.
+    session_allow: Mutex<BTreeSet<String>>,
+    remember_next: Mutex<bool>,
 }
 
 impl<'a, 'ctx> RestateRuntime<'a, 'ctx> {
@@ -69,6 +77,11 @@ impl<'a, 'ctx> RestateRuntime<'a, 'ctx> {
             .get::<Json<EventRing>>("events")
             .await?
             .map(|j| j.into_inner());
+        let allowed: BTreeSet<String> = ctx
+            .get::<Json<LoopStateHeader>>("loop_state")
+            .await?
+            .map(|j| j.into_inner().session_allow.into_iter().collect())
+            .unwrap_or_default();
         Ok(Self {
             ctx,
             app,
@@ -81,6 +94,8 @@ impl<'a, 'ctx> RestateRuntime<'a, 'ctx> {
             now,
             uuid_seed: ctx.random_seed(),
             uuid_counter: AtomicU64::new(0),
+            session_allow: Mutex::new(allowed),
+            remember_next: Mutex::new(false),
         })
     }
 
@@ -274,13 +289,100 @@ impl AgentRuntime for RestateRuntime<'_, '_> {
         }
     }
 
+    fn remember_allow(&self, tool: &str) {
+        self.session_allow
+            .lock()
+            .expect("session allow lock poisoned")
+            .insert(tool.to_string());
+    }
+
+    fn session_allows(&self, tool: &str) -> bool {
+        self.session_allow
+            .lock()
+            .expect("session allow lock poisoned")
+            .contains(tool)
+    }
+
+    fn take_remember(&self) -> bool {
+        let mut flag = self.remember_next.lock().expect("remember lock poisoned");
+        let value = *flag;
+        *flag = false;
+        value
+    }
+
     async fn await_approval(&self, req: ApprovalRequest) -> Result<ApprovalDecision, HarnessError> {
-        // Phase 9 replaces this with awakeable + timer; today it mirrors the
-        // in-memory auto-approve default (spec §7 table).
+        use crate::store::StateKv;
+        use restate_sdk::prelude::ContextAwakeables;
         the_loop_harness::global_metrics().approval_pending();
-        tracing::warn!("auto-approving {} (Phase 9 adds awakeables)", req.action);
+        let (id, promise) = self.ctx.awakeable::<Json<ApprovalResolution>>();
+        let mut header: LoopStateHeader = self
+            .ctx
+            .get_state("loop_state")
+            .await
+            .map_err(HarnessError::Config)?
+            .unwrap_or_default();
+        header.status = TaskStatus::AwaitingApproval;
+        header.pending_approval = Some(PendingApprovalWire {
+            awakeable_id: id.clone(),
+            action: req.action.clone(),
+            risk: req.risk,
+            details: req.prompt.clone(),
+            requested_at: Some(self.now),
+        });
+        self.ctx.set_state("loop_state", header.clone());
+        let action = req.action.clone();
+        let session_id = self.ctx.key().to_string();
+        let _: Json<()> = self
+            .ctx
+            .run(move || async move {
+                tracing::warn!(
+                    session_id = %session_id,
+                    action = %action,
+                    "APPROVAL REQUIRED — the-loop approve <session> --yes|--no"
+                );
+                Ok::<_, restate_sdk::prelude::HandlerError>(Json(()))
+            })
+            .name(format!("approval.notify.{id}"))
+            .await
+            .map_err(|e| HarnessError::Config(e.to_string()))?;
+
+        let timeout = self
+            .ctx
+            .sleep(Duration::from_secs(self.app.limits.approval_timeout_secs));
+        let resolution = restate_sdk::select! {
+            Ok(Json(res)) = promise => res,
+            _ = timeout => ApprovalResolution {
+                allow: false,
+                by: "system".into(),
+                reason: "approval timeout".into(),
+                remember: false,
+            },
+            else => ApprovalResolution {
+                allow: false,
+                by: "system".into(),
+                reason: "approval failed".into(),
+                remember: false,
+            },
+            on_cancel => {
+                the_loop_harness::global_metrics().approval_settled();
+                return Err(HarnessError::Cancelled);
+            }
+        };
+        header.status = TaskStatus::Running;
+        header.pending_approval = None;
+        self.ctx.set_state("loop_state", header);
         the_loop_harness::global_metrics().approval_settled();
-        Ok(ApprovalDecision::Allow)
+        if resolution.remember {
+            *self.remember_next.lock().expect("remember lock poisoned") = true;
+        }
+        if resolution.allow {
+            Ok(ApprovalDecision::Allow)
+        } else {
+            Ok(ApprovalDecision::Deny(format!(
+                "rejected by {}: {}",
+                resolution.by, resolution.reason
+            )))
+        }
     }
 
     async fn checkpoint(&self, st: &LoopState) -> Result<(), HarnessError> {

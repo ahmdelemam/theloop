@@ -9,6 +9,7 @@ pub mod grep;
 pub mod output;
 pub mod read_file;
 pub mod registry;
+pub mod request_approval;
 pub mod shell;
 pub mod skills;
 pub mod spawn_subagent;

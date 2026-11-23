@@ -215,6 +215,11 @@ fn merge_limits(default: &Limits, loaded: &Limits) -> Limits {
         } else {
             loaded.max_concurrent_sessions
         },
+        approval_timeout_secs: if loaded.approval_timeout_secs == 0 {
+            default.approval_timeout_secs
+        } else {
+            loaded.approval_timeout_secs
+        },
     }
 }
 
@@ -322,8 +327,14 @@ fn collect_agents_md(repo_root: &Path) -> Result<String, HarnessError> {
 mod tests {
     use super::*;
 
+    fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().expect("config env lock poisoned")
+    }
+
     #[test]
     fn loads_repo_config() {
+        let _guard = env_lock();
         // The real repo config must load (startup validation gate).
         let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
@@ -350,6 +361,7 @@ mod tests {
 
     #[test]
     fn config_loads_from_env() {
+        let _guard = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("harness.yaml");
         std::fs::write(&path, "limits:\n  max_turns: 12\n").unwrap();

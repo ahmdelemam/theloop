@@ -442,4 +442,42 @@ mod tests {
             Decision::Ask(_)
         ));
     }
+
+    #[test]
+    fn ask_rule_triggers_approval() {
+        let policy = PermissionPolicy::default()
+            .ask_rule("shell(git push*)")
+            .unwrap();
+        let push = ToolUse {
+            id: "t".into(),
+            name: "shell".into(),
+            input: serde_json::json!({"command": "git push origin main"}),
+        };
+        assert!(matches!(
+            policy.decide(&spec("shell", false), &push),
+            Decision::Ask(_)
+        ));
+    }
+
+    #[test]
+    fn remember_scope_adds_rule() {
+        let push = ToolUse {
+            id: "t".into(),
+            name: "shell".into(),
+            input: serde_json::json!({"command": "git push origin main"}),
+        };
+        let shell = spec("shell", false);
+        let before = PermissionPolicy::default();
+        assert!(matches!(before.decide(&shell, &push), Decision::Ask(_)));
+        let remembered = before.allow_rule("shell").unwrap();
+        assert!(matches!(remembered.decide(&shell, &push), Decision::Allow));
+    }
+
+    #[test]
+    fn rejection_is_observation() {
+        let reason = "rejected by ada: run tests first";
+        let result = crate::tools::ToolResult::error("call-1", reason);
+        assert!(result.is_error);
+        assert_eq!(result.text(), reason);
+    }
 }

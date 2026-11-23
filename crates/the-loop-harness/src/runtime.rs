@@ -85,6 +85,19 @@ pub trait AgentRuntime {
     /// Resolve an `Ask` permission decision (Phase 9 approvals).
     async fn await_approval(&self, req: ApprovalRequest) -> Result<ApprovalDecision, HarnessError>;
 
+    /// Remember a tool name for the rest of this invocation ("always allow").
+    fn remember_allow(&self, _tool: &str) {}
+
+    /// True when `remember_allow` already recorded this tool.
+    fn session_allows(&self, _tool: &str) -> bool {
+        false
+    }
+
+    /// Whether the approval that just completed asked to remember the tool.
+    fn take_remember(&self) -> bool {
+        false
+    }
+
     /// Persist loop state (durable, bounded — spec §8).
     async fn checkpoint(&self, st: &LoopState) -> Result<(), HarnessError>;
 

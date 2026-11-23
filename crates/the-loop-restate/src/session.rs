@@ -13,11 +13,12 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use restate_sdk::prelude::*;
-use the_loop_harness::{AgentRuntime, LoopState, QueryLoop, RunOutcome};
+use serde::Deserialize;
+use the_loop_harness::{AgentRuntime, HarnessError, LoopState, QueryLoop, RunOutcome};
 use the_loop_sandbox::{SandboxCreateOptions, SandboxHandle};
 use the_loop_types::{
-    AgentEvent, EventRing, LoopStateHeader, Message, RunOverrides, SessionMode, StatusResponse,
-    TaskStatus, TurnSummary, UserMessage,
+    AgentEvent, EventRing, LoopStateHeader, Message, PendingApprovalWire, RunOverrides,
+    SessionMode, StatusResponse, TaskStatus, TurnSummary, UserMessage,
 };
 
 use crate::app::AppState;
@@ -206,6 +207,36 @@ impl Session {
         drive_and_settle(&ctx, app.clone(), &loop_, &mut st, &rt).await
     }
 
+    /// Resolve the pending awakeable. Shared handlers cannot write state;
+    /// `submit` clears `pending_approval` when it resumes.
+    #[handler]
+    async fn approve(
+        &self,
+        ctx: SharedObjectContext<'_>,
+        Json(req): Json<ApproveRequest>,
+    ) -> Result<(), HandlerError> {
+        let header: LoopStateHeader = ctx
+            .get::<Json<LoopStateHeader>>("loop_state")
+            .await?
+            .map(|j| j.into_inner())
+            .unwrap_or_default();
+        let id = approve_target(
+            header.pending_approval.as_ref(),
+            req.awakeable_id.as_deref(),
+        )
+        .map_err(TerminalError::new)?;
+        ctx.resolve_awakeable(
+            &id,
+            Json(the_loop_types::ApprovalResolution {
+                allow: req.allow,
+                by: req.by,
+                reason: req.reason,
+                remember: req.remember,
+            }),
+        );
+        Ok(())
+    }
+
     /// Read-only progress poll — never blocks `submit` (shared handler).
     #[handler]
     async fn status(
@@ -345,8 +376,20 @@ async fn drive_and_settle(
     st: &mut LoopState,
     rt: &RestateRuntime<'_, '_>,
 ) -> Result<Json<TurnSummary>, HandlerError> {
-    let outcome = loop_.drive(rt, st).await.map_err(harness_to_handler)?;
-    settle_outcome(ctx, app, loop_, st, rt, outcome).await
+    let drive = loop_.drive(rt, st).await;
+    let cancelled = matches!(drive, Err(HarnessError::Cancelled));
+    let outcome = match drive {
+        Ok(outcome) => outcome,
+        Err(HarnessError::Cancelled) => RunOutcome::Cancelled,
+        Err(e) => return Err(harness_to_handler(e)),
+    };
+    let summary = settle_outcome(ctx, app, loop_, st, rt, outcome).await?;
+    if cancelled {
+        // Compensation (checkpoint + sandbox teardown) already ran. End the
+        // invocation as cancelled so Restate does not retry it.
+        return Err(harness_to_handler(HarnessError::Cancelled));
+    }
+    Ok(summary)
 }
 
 /// Settle a finished direct-mode drive (phase-03 semantics).
@@ -462,6 +505,33 @@ fn summarize(st: &LoopState, cost_usd: f64, invocation_id: String) -> TurnSummar
     }
 }
 
+#[derive(Debug, Deserialize)]
+struct ApproveRequest {
+    #[serde(default)]
+    awakeable_id: Option<String>,
+    allow: bool,
+    #[serde(default)]
+    by: String,
+    #[serde(default)]
+    reason: String,
+    #[serde(default)]
+    remember: bool,
+}
+
+/// The awakeable id the shared handler may resolve. It does not write state.
+pub fn approve_target(
+    pending: Option<&PendingApprovalWire>,
+    requested_id: Option<&str>,
+) -> Result<String, String> {
+    let pending = pending.ok_or_else(|| "no pending approval".to_string())?;
+    if let Some(id) = requested_id {
+        if id != pending.awakeable_id {
+            return Err("awakeable id mismatch".into());
+        }
+    }
+    Ok(pending.awakeable_id.clone())
+}
+
 /// Releases the concurrency slot when `submit` returns, unless the run
 /// yielded and must keep the slot for `resume`.
 struct SessionSlot {
@@ -492,4 +562,24 @@ pub async fn serve(app: Arc<AppState>, addr: SocketAddr) {
     )
     .listen_and_serve(addr)
     .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use the_loop_types::RiskLevel;
+
+    #[test]
+    fn approve_handler_readonly() {
+        assert!(approve_target(None, None).is_err());
+        let pending = PendingApprovalWire {
+            awakeable_id: "aw-1".into(),
+            action: "shell".into(),
+            risk: RiskLevel::Medium,
+            details: String::new(),
+            requested_at: None,
+        };
+        assert_eq!(approve_target(Some(&pending), None).unwrap(), "aw-1");
+        assert!(approve_target(Some(&pending), Some("other")).is_err());
+    }
 }

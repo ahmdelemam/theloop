@@ -70,6 +70,32 @@ enum Command {
         mode: String,
     },
 
+    /// Approve or reject the session's pending action.
+    Approve {
+        id: String,
+        #[arg(long, default_value = "http://localhost:8080")]
+        ingress: String,
+        /// Approve the pending action.
+        #[arg(long, conflicts_with = "no")]
+        yes: bool,
+        /// Reject the pending action.
+        #[arg(long, conflicts_with = "yes")]
+        no: bool,
+        #[arg(long)]
+        reason: Option<String>,
+        /// Allow this tool for the rest of the session.
+        #[arg(long)]
+        remember: bool,
+    },
+
+    /// Cancel the in-flight invocation for a session.
+    Cancel {
+        id: String,
+        /// Restate admin URL.
+        #[arg(long, default_value = "http://localhost:9070")]
+        admin: String,
+    },
+
     /// Show the durable status of a session.
     Status {
         /// Session id.
@@ -270,6 +296,69 @@ async fn run(command: Command) -> anyhow::Result<()> {
             }
             watch(&client, &ingress, &session_id, poll_ms, 0).await
         }
+        Command::Approve {
+            id,
+            ingress,
+            yes,
+            no,
+            reason,
+            remember,
+        } => {
+            if yes == no {
+                anyhow::bail!("pass exactly one of --yes or --no");
+            }
+            check_session_id(&id)?;
+            let by = std::env::var("USER").unwrap_or_else(|_| "cli".into());
+            let body = approve_body(yes, &by, reason.as_deref().unwrap_or(""), remember);
+            let url = format!("{}/Session/{id}/approve", ingress.trim_end_matches('/'));
+            let resp = reqwest::Client::new().post(url).json(&body).send().await?;
+            if !resp.status().is_success() {
+                anyhow::bail!(
+                    "approve failed: {} {}",
+                    resp.status(),
+                    resp.text().await.unwrap_or_default()
+                );
+            }
+            println!("approval sent for {id}");
+            Ok(())
+        }
+        Command::Cancel { id, admin } => {
+            check_session_id(&id)?;
+            let client = reqwest::Client::new();
+            let ids = invocation_ids(
+                &client
+                    .post(format!("{}/query", admin.trim_end_matches('/')))
+                    .json(&serde_json::json!({
+                        "query": cancel_query(&id)?,
+                    }))
+                    .send()
+                    .await?
+                    .text()
+                    .await?,
+            )?;
+            if ids.is_empty() {
+                println!("no in-flight invocation for {id}");
+                return Ok(());
+            }
+            for inv in ids {
+                let resp = client
+                    .post(format!(
+                        "{}/invocations/{inv}/cancel",
+                        admin.trim_end_matches('/')
+                    ))
+                    .send()
+                    .await?;
+                if !resp.status().is_success() {
+                    anyhow::bail!(
+                        "cancel {inv} failed: {} {}",
+                        resp.status(),
+                        resp.text().await.unwrap_or_default()
+                    );
+                }
+                println!("cancelled {inv}");
+            }
+            Ok(())
+        }
         Command::Status { id, ingress } => {
             let status = fetch_status(&reqwest::Client::new(), &ingress, &id).await?;
             print_status(&status);
@@ -337,6 +426,55 @@ fn print_status(s: &StatusResponse) {
     if let Some(err) = &s.error {
         println!("error:\n{err}");
     }
+    if let Some(pending) = &s.pending_approval {
+        println!(
+            "pending_approval action={} risk={:?}",
+            pending.action, pending.risk
+        );
+    }
+}
+
+fn check_session_id(session_id: &str) -> anyhow::Result<()> {
+    if session_id.is_empty()
+        || !session_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        anyhow::bail!("session id must be alphanumeric");
+    }
+    Ok(())
+}
+
+fn approve_body(allow: bool, by: &str, reason: &str, remember: bool) -> serde_json::Value {
+    serde_json::json!({
+        "allow": allow,
+        "by": by,
+        "reason": reason,
+        "remember": remember,
+    })
+}
+
+fn cancel_query(session_id: &str) -> anyhow::Result<String> {
+    check_session_id(session_id)?;
+    Ok(format!(
+        "SELECT id FROM sys_invocation WHERE target_service_key = '{session_id}' AND status IN ('running', 'backing-off', 'suspended', 'ready')"
+    ))
+}
+
+fn invocation_ids(body: &str) -> anyhow::Result<Vec<String>> {
+    let value: serde_json::Value = serde_json::from_str(body).map_err(anyhow::Error::msg)?;
+    let rows = value
+        .get("rows")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut ids = Vec::new();
+    for row in rows {
+        if let Some(id) = row.get("id").and_then(|v| v.as_str()) {
+            ids.push(id.to_string());
+        }
+    }
+    Ok(ids)
 }
 
 /// Poll status until the run submitted by THIS command reaches a terminal
@@ -505,5 +643,21 @@ mod tests {
         let text = String::from_utf8_lossy(&buf[..n]);
         assert!(text.contains("200"), "{text}");
         assert!(text.contains("\"mcp_servers\":2"), "{text}");
+    }
+
+    #[test]
+    fn cancel_lists_invocation_ids() {
+        let query = cancel_query("sess-1").unwrap();
+        assert!(query.contains("sess-1"));
+        assert!(query.contains("'running'"));
+        assert!(cancel_query("bad'id").is_err());
+        let ids = invocation_ids(r#"{"rows":[{"id":"inv_1"},{"id":"inv_2"}]}"#).unwrap();
+        assert_eq!(ids, vec!["inv_1".to_string(), "inv_2".to_string()]);
+        assert!(invocation_ids(r#"{"rows":[]}"#).unwrap().is_empty());
+        let body = approve_body(false, "ada", "run tests first", true);
+        assert_eq!(body["allow"], false);
+        assert_eq!(body["by"], "ada");
+        assert_eq!(body["reason"], "run tests first");
+        assert_eq!(body["remember"], true);
     }
 }

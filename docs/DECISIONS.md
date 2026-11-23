@@ -103,3 +103,16 @@ inside the session sandbox; this phase does not.
 **Consequences:** A compromised or malicious stdio server can act as the
 worker user. Operators keep the server list short and do not pass secret
 env vars the tool does not need.
+
+## ADR-009: Approvals suspend on Restate awakeables
+**Status:** Accepted
+**Context:** Destructive actions need a person in the loop, and the wait
+must survive a worker restart without polling.
+**Decision:** `Ask` decisions create an awakeable, write `pending_approval`
+from the exclusive handler, and wait until `Session/approve` resolves it
+or `approval_timeout_secs` (default 24h) elapses. The shared approve
+handler does not write state. Cancel uses the admin API against the
+in-flight invocation. "Always allow" records the tool name for the rest
+of that invocation.
+**Consequences:** One pending approval per session. The audit trail is
+the journal plus the approval log line (who, action, when).

@@ -56,6 +56,9 @@ impl ToolRegistry {
         registry.register(Arc::new(crate::tools::git_diff::GitDiffTool::new()));
         registry.register(Arc::new(crate::tools::shell::ShellTool::new()));
         registry.register(Arc::new(crate::tools::todos::WriteTodosTool::new()));
+        registry.register(Arc::new(
+            crate::tools::request_approval::RequestApprovalTool::new(),
+        ));
         registry.register(Arc::new(crate::tools::skills::LoadSkillTool::new()));
         registry.register(Arc::new(
             crate::tools::escalate_to_plan::EscalateToPlanTool::new(),
@@ -264,7 +267,9 @@ impl ToolRegistry {
                             }
                         })
                         .collect();
-                    chunked.extend(join_all(futures).await);
+                    for item in join_all(futures).await {
+                        chunked.push(item?);
+                    }
                 }
                 chunked
             } else {
@@ -272,7 +277,7 @@ impl ToolRegistry {
                 let step = format!("tool.{}.{}.{}", st.turn, call.name, call.id);
                 vec![
                     self.run_one(rt, ctx_ref, permissions, hooks, call, &step, Some(&mut *st))
-                        .await,
+                        .await?,
                 ]
             };
             for res in group_results {
@@ -298,8 +303,8 @@ impl ToolRegistry {
         hooks: &HookRegistry,
         call: &ToolUse,
         step: &str,
-        st: Option<&mut LoopState>,
-    ) -> ToolResult {
+        mut st: Option<&mut LoopState>,
+    ) -> Result<ToolResult, HarnessError> {
         let started = rt.now();
         let finish = |rt: &R, res: ToolResult| {
             rt.emit(AgentEvent::ToolFinished {
@@ -308,7 +313,7 @@ impl ToolRegistry {
                 duration_ms: 0,
                 output_preview: preview(&res.text()),
             });
-            res
+            Ok(res)
         };
 
         let Some(tool) = self.get(&call.name) else {
@@ -351,31 +356,43 @@ impl ToolRegistry {
                     ),
                 );
             }
+            Decision::Ask(prompt)
+                if rt.session_allows(&call.name)
+                    || st
+                        .as_ref()
+                        .is_some_and(|s| s.session_allow.contains(&call.name)) =>
+            {
+                let _ = prompt;
+            }
             Decision::Ask(prompt) => {
-                let risk = risk_of(&spec);
+                let (action, risk, prompt) = approval_request_view(call, &spec, prompt);
                 rt.emit(AgentEvent::ApprovalRequested {
                     awakeable_id: call.id.clone(),
-                    action: call.name.clone(),
+                    action: action.clone(),
                     risk,
                 });
                 match rt
                     .await_approval(ApprovalRequest {
-                        action: call.name.clone(),
+                        action,
                         prompt,
                         risk,
                     })
                     .await
                 {
                     Ok(ApprovalDecision::Deny(reason)) => {
-                        return finish(
-                            rt,
-                            ToolResult::error(
-                                &call.id,
-                                format!("denied: {reason}. Do not retry; choose another approach."),
-                            ),
-                        );
+                        return finish(rt, ToolResult::error(&call.id, rejection_text(&reason)));
                     }
-                    Ok(ApprovalDecision::Allow) => {}
+                    Ok(ApprovalDecision::Allow) => {
+                        // Remembering `request_approval` would skip every later
+                        // explicit ask. Remember only the concrete tool.
+                        if rt.take_remember() && call.name != "request_approval" {
+                            rt.remember_allow(&call.name);
+                            if let Some(state) = st.as_mut() {
+                                state.session_allow.insert(call.name.clone());
+                            }
+                        }
+                    }
+                    Err(HarnessError::Cancelled) => return Err(HarnessError::Cancelled),
                     Err(e) => {
                         return finish(
                             rt,
@@ -457,6 +474,13 @@ impl ToolRegistry {
             "spawn_subagent" => {
                 self.spawn_subagent_dispatch(rt, ctx, permissions, st, call)
                     .await
+            }
+            "request_approval" => {
+                let (action, _, _) = crate::tools::request_approval::approval_view(&call.input);
+                if action.is_empty() {
+                    return ToolResult::error(&call.id, "action is required");
+                }
+                ToolResult::ok(&call.id, format!("approved: {action}"))
             }
             "escalate_to_plan" => {
                 let Some(st) = st else {
@@ -628,6 +652,39 @@ fn truncate_chars(s: &str, cap: usize) -> &str {
     }
 }
 
+fn approval_request_view(
+    call: &ToolUse,
+    spec: &crate::tools::spec::ToolSpec,
+    prompt: String,
+) -> (String, RiskLevel, String) {
+    if call.name == "request_approval" {
+        let (action, risk, details) = crate::tools::request_approval::approval_view(&call.input);
+        let action = if action.is_empty() {
+            call.name.clone()
+        } else {
+            action
+        };
+        let prompt = if details.is_empty() {
+            prompt
+        } else {
+            format!("{prompt}\n{details}")
+        };
+        (action, risk, prompt)
+    } else {
+        (call.name.clone(), risk_of(spec), prompt)
+    }
+}
+
+/// A person rejected the call. Keep their wording; other denies stay a
+/// policy observation the model must not retry.
+fn rejection_text(reason: &str) -> String {
+    if reason.starts_with("rejected by ") {
+        reason.to_string()
+    } else {
+        format!("denied: {reason}. Do not retry; choose another approach.")
+    }
+}
+
 fn risk_of(spec: &crate::tools::spec::ToolSpec) -> RiskLevel {
     if spec.annotations.open_world {
         RiskLevel::High
@@ -748,5 +805,17 @@ mod tests {
             Decision::Deny(_)
         ));
         assert!(registry.validate_agent_tools(&def).is_ok());
+    }
+
+    #[test]
+    fn rejection_text_keeps_the_person_wording() {
+        assert_eq!(
+            rejection_text("rejected by ada: run tests first"),
+            "rejected by ada: run tests first"
+        );
+        assert_eq!(
+            rejection_text("policy"),
+            "denied: policy. Do not retry; choose another approach."
+        );
     }
 }

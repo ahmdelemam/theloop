@@ -4,7 +4,7 @@
 //! Determinism: every collection that reaches prompts or persisted state uses
 //! ordered maps (`BTreeMap`/`Vec`), never `HashMap` iteration (spec §8).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Utc};
@@ -218,6 +218,8 @@ pub struct LoopState {
     pub compaction_count: u32,
     /// Artifact paths for this session (bodies live on disk).
     pub artifact_refs: Vec<the_loop_types::ArtifactRef>,
+    /// Tool names approved for the rest of the session ("always allow").
+    pub session_allow: BTreeSet<String>,
 }
 
 impl LoopState {
@@ -252,6 +254,7 @@ impl LoopState {
             history_head: 0,
             compaction_count: 0,
             artifact_refs: Vec::new(),
+            session_allow: BTreeSet::new(),
         }
     }
 
@@ -301,6 +304,7 @@ impl LoopState {
             history_head: self.history_head,
             compaction_count: self.compaction_count,
             artifact_refs: self.artifact_refs.clone(),
+            session_allow: self.session_allow.iter().cloned().collect(),
             usage: self.usage,
             cost_usd,
             started_at: Some(self.started_at),
@@ -323,6 +327,7 @@ impl LoopState {
         self.history_head = h.history_head;
         self.compaction_count = h.compaction_count;
         self.artifact_refs = h.artifact_refs.clone();
+        self.session_allow = h.session_allow.iter().cloned().collect();
         self.usage = h.usage;
         self.todos = h.todos.iter().map(Into::into).collect();
         self.final_answer = h.final_answer.clone();

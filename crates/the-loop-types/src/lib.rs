@@ -19,8 +19,9 @@ pub use planning::{
     execution_order, validate_plan,
 };
 pub use session::{
-    EVENT_RING_CAP, EventRing, LoopStateHeader, PendingApprovalWire, RingEntry, RunOverrides,
-    SandboxHandleWire, SendResponse, StatusResponse, TodoWire, TurnSummary, UserMessage,
+    ApprovalResolution, EVENT_RING_CAP, EventRing, LoopStateHeader, PendingApprovalWire, RingEntry,
+    RunOverrides, SandboxHandleWire, SendResponse, StatusResponse, TodoWire, TurnSummary,
+    UserMessage,
 };
 pub use subagent::{
     ArtifactRef, Budget, PermissionPolicySnapshot, SubagentHandoff, SubagentReport, WorkspaceMode,

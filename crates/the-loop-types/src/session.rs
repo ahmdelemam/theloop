@@ -83,6 +83,20 @@ pub struct PendingApprovalWire {
     pub awakeable_id: String,
     pub action: String,
     pub risk: RiskLevel,
+    #[serde(default)]
+    pub details: String,
+    #[serde(default)]
+    pub requested_at: Option<DateTime<Utc>>,
+}
+
+/// Payload a shared `approve` handler resolves onto the awakeable.
+/// The exclusive handler clears `pending_approval` after it resumes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApprovalResolution {
+    pub allow: bool,
+    pub by: String,
+    pub reason: String,
+    pub remember: bool,
 }
 
 /// The small durable session summary (phase-03 plan §state layout). Written
@@ -119,6 +133,9 @@ pub struct LoopStateHeader {
     pub agent_id: Option<String>,
     /// Resolved model alias (override or agent default) for resume determinism.
     pub model_alias: Option<String>,
+    /// Tool names a person allowed for the rest of this session.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub session_allow: Vec<String>,
 }
 
 /// One entry of the bounded event ring (spec §10).
@@ -208,6 +225,8 @@ pub struct StatusResponse {
     pub final_answer: Option<String>,
     pub error: Option<String>,
     pub event_seq: u64,
+    #[serde(default)]
+    pub pending_approval: Option<PendingApprovalWire>,
 }
 
 impl StatusResponse {
@@ -223,6 +242,7 @@ impl StatusResponse {
             final_answer: h.final_answer.clone(),
             error: h.error.clone(),
             event_seq: h.event_seq,
+            pending_approval: h.pending_approval.clone(),
         }
     }
 
@@ -304,6 +324,7 @@ mod tests {
             model_alias: Some("main".into()),
             compaction_count: 0,
             artifact_refs: Vec::new(),
+            session_allow: vec!["shell".into()],
         };
         let json = serde_json::to_string(&h).unwrap();
         let back: LoopStateHeader = serde_json::from_str(&json).unwrap();
