@@ -1,5 +1,6 @@
 //! Provider adapters.
 
+pub mod cassette;
 pub mod commandcode;
 pub mod mock;
 pub mod openai_compat;

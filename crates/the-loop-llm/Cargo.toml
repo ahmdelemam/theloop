@@ -20,6 +20,8 @@ secrecy = "0.8"
 url = "2"
 httpdate = "1"
 the-loop-types = { workspace = true }
+sha2 = { workspace = true }
 
 [dev-dependencies]
+tempfile = { workspace = true }
 wiremock = "0.6"

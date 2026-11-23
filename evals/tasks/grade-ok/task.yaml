@@ -1,0 +1,10 @@
+id: grade-ok
+goal: The fixture already satisfies the grader.
+agent: general
+budget:
+  max_turns: 5
+  max_cost_usd: 0.0
+grader:
+  type: command
+  run: sh grade.sh
+tags: [smoke]

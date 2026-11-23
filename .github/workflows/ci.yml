@@ -18,7 +18,8 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: test
         # Restate integration tests need a live server and are not part of
-        # this job. Replay evals land with phase 12.
+        # this job. Cassette replay is covered by the-loop-llm tests. The
+        # live model suite is not a job here.
         run: |
           cargo test --workspace --lib
           cargo test -p the-loop-harness --tests

@@ -7,6 +7,8 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+mod eval;
+
 use clap::{Parser, Subcommand};
 use the_loop_types::{AgentEvent, SendResponse, StatusResponse, UserMessage};
 
@@ -94,6 +96,14 @@ enum Command {
         /// Restate admin URL.
         #[arg(long, default_value = "http://localhost:9070")]
         admin: String,
+    },
+
+    /// Run a command-grader suite and write JSONL plus a markdown report.
+    Eval {
+        #[arg(long, default_value = "evals/suites/smoke.yaml")]
+        suite: String,
+        #[arg(long, default_value = "eval-results/latest")]
+        out: String,
     },
 
     /// Show the durable status of a session.
@@ -357,6 +367,16 @@ async fn run(command: Command) -> anyhow::Result<()> {
                 }
                 println!("cancelled {inv}");
             }
+            Ok(())
+        }
+        Command::Eval { suite, out } => {
+            let root = eval::default_repo_root();
+            let report = eval::run_suite(
+                &root,
+                std::path::Path::new(&suite),
+                std::path::Path::new(&out),
+            )?;
+            print!("{report}");
             Ok(())
         }
         Command::Status { id, ingress } => {

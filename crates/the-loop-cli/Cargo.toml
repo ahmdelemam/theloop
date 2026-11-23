@@ -18,6 +18,7 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+serde_yaml = "0.9"
 reqwest = { workspace = true }
 uuid = { workspace = true }
 the-loop-types = { workspace = true }
@@ -26,3 +27,6 @@ the-loop-harness = { workspace = true }
 the-loop-restate = { workspace = true }
 the-loop-memory = { workspace = true }
 the-loop-sandbox = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
