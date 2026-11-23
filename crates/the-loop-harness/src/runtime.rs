@@ -177,8 +177,10 @@ impl InMemoryRuntime {
 }
 
 impl AgentRuntime for InMemoryRuntime {
-    async fn llm(&self, _step: &str, req: ModelRequest) -> Result<ModelResponse, HarnessError> {
-        Ok(self.llm.complete(req, None).await?)
+    async fn llm(&self, step: &str, req: ModelRequest) -> Result<ModelResponse, HarnessError> {
+        let resp = self.llm.complete(req, None).await?;
+        crate::telemetry::observe_chat(step, self.llm.id(), &resp, 0.0);
+        Ok(resp)
     }
 
     async fn run_local_tool(
@@ -196,7 +198,7 @@ impl AgentRuntime for InMemoryRuntime {
             .signed_duration_since(started)
             .num_milliseconds()
             .max(0) as u64;
-        let mut res = match result {
+        let res = match result {
             Err(_elapsed) => {
                 ToolResult::error(&call.id, format!("timed out after {}s", timeout.as_secs()))
             }
@@ -204,8 +206,7 @@ impl AgentRuntime for InMemoryRuntime {
             Ok(Ok(out)) => ToolResult::ok(&call.id, out.text),
         };
         let _ = duration_ms;
-        // Record duration in the result text? No — keep events only.
-        let _ = &mut res;
+        crate::telemetry::observe_tool(&call.name, &call.id, res.is_error);
         res
     }
 
@@ -232,6 +233,7 @@ impl AgentRuntime for InMemoryRuntime {
     }
 
     async fn await_approval(&self, req: ApprovalRequest) -> Result<ApprovalDecision, HarnessError> {
+        crate::telemetry::global_metrics().approval_pending();
         let mut resolver = self.approvals.lock().expect("approvals lock poisoned");
         let decision = match &mut *resolver {
             ApprovalResolver::AutoApprove(true) => ApprovalDecision::Allow,
@@ -242,6 +244,8 @@ impl AgentRuntime for InMemoryRuntime {
                 .pop_front()
                 .unwrap_or_else(|| ApprovalDecision::Deny("approval script exhausted".into())),
         };
+        drop(resolver);
+        crate::telemetry::global_metrics().approval_settled();
         let _ = req.action;
         Ok(decision)
     }

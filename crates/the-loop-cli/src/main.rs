@@ -25,6 +25,9 @@ enum Command {
         /// host.docker.internal).
         #[arg(long, default_value = "0.0.0.0:9080")]
         addr: String,
+        /// Liveness/readiness address (`GET /health`).
+        #[arg(long, default_value = "0.0.0.0:9090")]
+        health_addr: String,
         /// Register this worker as a Restate deployment before serving
         /// (dev convenience; uses the compose `extra_hosts` mapping).
         #[arg(long)]
@@ -99,8 +102,20 @@ enum Command {
     },
 }
 
+fn init_tracing() {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    // Stdout JSON logs in every environment. An OTLP collector is not wired:
+    // the GenAI fields are on these events, which a collector can scrape.
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .json()
+        .try_init();
+}
+
 #[tokio::main]
 async fn main() {
+    init_tracing();
     let cli = Cli::parse();
     match run(cli.command).await {
         Ok(()) => {}
@@ -115,11 +130,18 @@ async fn run(command: Command) -> anyhow::Result<()> {
     match command {
         Command::Serve {
             addr,
+            health_addr,
             register,
             admin,
             sandbox_backend,
         } => {
-            let repo_root = std::env::current_dir()?;
+            let repo_root = match std::env::var("THE_LOOP_CONFIG_DIR") {
+                Ok(dir) if !dir.is_empty() => PathBuf::from(dir)
+                    .parent()
+                    .unwrap_or(std::path::Path::new("."))
+                    .to_path_buf(),
+                _ => std::env::current_dir()?,
+            };
             let app = if let Some(backend) = sandbox_backend {
                 the_loop_restate::AppState::load_with_sandbox_backend(&repo_root, &backend)
                     .map_err(anyhow::Error::msg)?
@@ -132,6 +154,18 @@ async fn run(command: Command) -> anyhow::Result<()> {
                 .await
                 .map_err(anyhow::Error::msg)?;
             app.set_mcp(mcp.registration().clone());
+            let artifacts = repo_root.join("artifacts");
+            if let Err(err) = the_loop_harness::cleanup_artifacts(
+                &artifacts,
+                Duration::from_secs(7 * 24 * 60 * 60),
+                std::time::SystemTime::now(),
+            ) {
+                tracing::warn!("artifact cleanup: {err}");
+            }
+            let health_addr: std::net::SocketAddr = health_addr.parse()?;
+            let mcp_servers = mcp_cfg.servers.len();
+            let health = serve_health(health_addr, mcp_servers).await?;
+            tracing::info!("health listening on {health}");
             let addr: std::net::SocketAddr = addr.parse()?;
             let mut serve = tokio::spawn(async move {
                 the_loop_restate::serve(app, addr).await;
@@ -170,11 +204,17 @@ async fn run(command: Command) -> anyhow::Result<()> {
                 }
             }
             println!("the-loop worker listening on {addr}");
+            let mut terminate =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
             tokio::select! {
                 res = &mut serve => {
                     res?;
                 }
                 _ = tokio::signal::ctrl_c() => {
+                    eprintln!("shutting down");
+                    serve.abort();
+                }
+                _ = terminate.recv() => {
                     eprintln!("shutting down");
                     serve.abort();
                 }
@@ -416,5 +456,54 @@ fn render_event(ev: &AgentEvent) -> String {
             usage.output_tokens
         ),
         AgentEvent::Finished { status } => format!("🏁 finished: {status}"),
+    }
+}
+
+/// `GET /health` for probes. Returns the bound address (port 0 picks a free one).
+async fn serve_health(
+    addr: std::net::SocketAddr,
+    mcp_servers: usize,
+) -> anyhow::Result<std::net::SocketAddr> {
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    let bound = listener.local_addr()?;
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let body = format!(r#"{{"status":"ok","mcp_servers":{mcp_servers}}}"#);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = tokio::io::AsyncWriteExt::write_all(&mut sock, resp.as_bytes()).await;
+        }
+    });
+    Ok(bound)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn health_endpoint() {
+        let addr = serve_health("127.0.0.1:0".parse().unwrap(), 2)
+            .await
+            .unwrap();
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        tokio::io::AsyncWriteExt::write_all(
+            &mut stream,
+            b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut buf = vec![0u8; 512];
+        let n = tokio::io::AsyncReadExt::read(&mut stream, &mut buf)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&buf[..n]);
+        assert!(text.contains("200"), "{text}");
+        assert!(text.contains("\"mcp_servers\":2"), "{text}");
     }
 }

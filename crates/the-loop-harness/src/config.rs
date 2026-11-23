@@ -1,9 +1,12 @@
-//! Config loading (direct file reads; figment lands in Phase 8):
-//! `config/harness.yaml`, `config/sandbox.yaml`, `config/agents.yaml`,
-//! `config/prompts/{agent}.md`, AGENTS.md, and the skills index.
+//! Config loading: YAML files under `config/`, then `THE_LOOP__*` env
+//! overrides (figment). `config/prompts/{agent}.md`, AGENTS.md, and the
+//! skills index are assembled into the system prompt.
 
 use std::path::{Path, PathBuf};
 
+use figment::Figment;
+use figment::providers::{Env, Serialized};
+use serde::Deserialize;
 use the_loop_llm::{ModelCaps, ModelRegistry, PricePerMtok};
 use the_loop_sandbox::{SandboxConfig, SandboxNetwork};
 
@@ -55,22 +58,20 @@ impl HarnessConfig {
     /// Load every harness config file under `repo_root/config`.
     pub fn load(repo_root: &Path) -> Result<Self, HarnessError> {
         let config_dir = repo_root.join("config");
-        let harness_yaml = std::fs::read_to_string(config_dir.join("harness.yaml"))
-            .map_err(|e| HarnessError::Config(format!("read config/harness.yaml: {e}")))?;
         let sandbox_yaml = std::fs::read_to_string(config_dir.join("sandbox.yaml"))
             .map_err(|e| HarnessError::Config(format!("read config/sandbox.yaml: {e}")))?;
         let agents_yaml = std::fs::read_to_string(config_dir.join("agents.yaml"))
             .map_err(|e| HarnessError::Config(format!("read config/agents.yaml: {e}")))?;
 
-        let mut limits: Limits = serde_yaml::from_str(&harness_yaml)
-            .map_err(|e| HarnessError::Config(format!("invalid harness.yaml: {e}")))?;
-        // serde defaults do not apply when the file omits nested keys — merge
-        // over the compiled-in defaults so missing fields keep spec values.
-        let merged = merge_limits(&Limits::default(), &limits);
-        limits = merged;
+        let limits = load_limits(&config_dir.join("harness.yaml"))?;
 
-        let sandbox: SandboxConfig = serde_yaml::from_str(&sandbox_yaml)
+        let mut sandbox: SandboxConfig = serde_yaml::from_str(&sandbox_yaml)
             .map_err(|e| HarnessError::Config(format!("invalid sandbox.yaml: {e}")))?;
+        if let Ok(backend) = std::env::var("THE_LOOP_SANDBOX_BACKEND") {
+            if !backend.is_empty() {
+                sandbox.backend = backend;
+            }
+        }
         let agents: AgentsYaml = serde_yaml::from_str(&agents_yaml)
             .map_err(|e| HarnessError::Config(format!("invalid agents.yaml: {e}")))?;
         Ok(Self {
@@ -209,7 +210,34 @@ fn merge_limits(default: &Limits, loaded: &Limits) -> Limits {
         } else {
             loaded.handoff_hard_tokens
         },
+        max_concurrent_sessions: if loaded.max_concurrent_sessions == 0 {
+            default.max_concurrent_sessions
+        } else {
+            loaded.max_concurrent_sessions
+        },
     }
+}
+
+#[derive(Debug, Deserialize, serde::Serialize)]
+struct HarnessFile {
+    #[serde(default)]
+    limits: Limits,
+}
+
+/// `harness.yaml` (`limits:` section) overlaid with
+/// `THE_LOOP__HARNESS__LIMITS__*` env vars. YAML is parsed with serde_yaml
+/// so numeric underscores (`2_000_000`) stay valid; figment applies the env.
+fn load_limits(path: &Path) -> Result<Limits, HarnessError> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| HarnessError::Config(format!("read {}: {e}", path.display())))?;
+    let file: HarnessFile = serde_yaml::from_str(&raw)
+        .map_err(|e| HarnessError::Config(format!("invalid {}: {e}", path.display())))?;
+    let file: HarnessFile = Figment::new()
+        .merge(Serialized::defaults(file))
+        .merge(Env::prefixed("THE_LOOP__HARNESS__").split("__"))
+        .extract()
+        .map_err(|e| HarnessError::Config(format!("invalid {}: {e}", path.display())))?;
+    Ok(merge_limits(&Limits::default(), &file.limits))
 }
 
 /// System prompt assembly (once per session — phase-02 plan):
@@ -304,7 +332,8 @@ mod tests {
             .unwrap()
             .to_path_buf();
         let cfg = HarnessConfig::load(&repo_root).unwrap();
-        assert!(cfg.limits.max_turns > 0);
+        assert_eq!(cfg.limits.max_turns, 50);
+        assert_eq!(cfg.limits.max_total_tokens, 2_000_000);
         assert_eq!(cfg.sandbox.backend, "docker");
 
         let registry = ModelRegistry::from_file(repo_root.join("config/models.yaml")).unwrap();
@@ -317,5 +346,59 @@ mod tests {
         assert!(agent.system_prompt.contains("<environment>"));
         assert!(agent.system_prompt.contains("<skills>"));
         assert!(!agent.model_id.is_empty());
+    }
+
+    #[test]
+    fn config_loads_from_env() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("harness.yaml");
+        std::fs::write(&path, "limits:\n  max_turns: 12\n").unwrap();
+        let loaded = load_limits(&path).unwrap();
+        assert_eq!(loaded.max_turns, 12);
+        // Missing keys keep the compiled default.
+        assert_eq!(
+            loaded.max_parallel_workers,
+            Limits::default().max_parallel_workers
+        );
+
+        // SAFETY: the process env is the figment source under test. Restored
+        // before the test returns so later tests see the previous value.
+        let previous = std::env::var("THE_LOOP__HARNESS__LIMITS__MAX_TURNS").ok();
+        unsafe { std::env::set_var("THE_LOOP__HARNESS__LIMITS__MAX_TURNS", "80") };
+        let overridden = load_limits(&path).unwrap();
+        match previous {
+            Some(value) => unsafe {
+                std::env::set_var("THE_LOOP__HARNESS__LIMITS__MAX_TURNS", value)
+            },
+            None => unsafe { std::env::remove_var("THE_LOOP__HARNESS__LIMITS__MAX_TURNS") },
+        }
+        assert_eq!(overridden.max_turns, 80);
+    }
+
+    #[test]
+    fn config_cross_refs_validated() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let registry = ModelRegistry::from_file(repo_root.join("config/models.yaml")).unwrap();
+        assert!(registry.resolve("not-a-model").is_err());
+
+        let skills = SkillsIndex::load(repo_root.join("config/skills")).unwrap();
+        let registry_tools = crate::tools::ToolRegistry::builtin(std::sync::Arc::new(skills));
+        let err = registry_tools
+            .validate_agent_tools(&crate::agents::AgentDefinition {
+                description: "t".into(),
+                model: "fast".into(),
+                system_prompt_file: "p.md".into(),
+                workspace: the_loop_types::WorkspaceMode::Shared,
+                allow: vec!["not_a_tool".into()],
+                deny: Vec::new(),
+                max_turns: 1,
+                report_max_tokens: 10,
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("not_a_tool"));
     }
 }

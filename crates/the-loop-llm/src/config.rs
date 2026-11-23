@@ -45,13 +45,19 @@ pub struct LlmConfig {
 }
 
 impl LlmConfig {
-    /// Load from a `config/llm.yaml`-shaped file. Phase 8 replaces this
-    /// direct load with figment layering; the shape stays identical.
+    /// Load from a `config/llm.yaml`-shaped file. `THE_LOOP_LLM_PROVIDER`
+    /// overrides the `provider` field when it is set.
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, LlmError> {
         let raw = std::fs::read_to_string(path.as_ref()).map_err(|e| {
             LlmError::config(format!("cannot read {}: {e}", path.as_ref().display()))
         })?;
-        Self::from_yaml(&raw)
+        let mut cfg = Self::from_yaml(&raw)?;
+        if let Ok(provider) = std::env::var("THE_LOOP_LLM_PROVIDER") {
+            if !provider.is_empty() {
+                cfg.provider = provider;
+            }
+        }
+        Ok(cfg)
     }
 
     pub fn from_yaml(yaml: &str) -> Result<Self, LlmError> {

@@ -45,6 +45,8 @@ tempfile = "3"
 # /restate/ routes, scope/limit keys) are NOT used in this workspace.
 restate-sdk = { version = "=0.12.0" }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+figment = { version = "0.10", features = ["yaml", "env"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 
 the-loop-types = { path = "crates/the-loop-types" }
 the-loop-llm = { path = "crates/the-loop-llm" }

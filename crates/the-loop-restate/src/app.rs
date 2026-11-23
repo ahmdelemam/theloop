@@ -14,7 +14,7 @@ use std::time::Duration;
 use restate_sdk::prelude::RunRetryPolicy;
 use the_loop_harness::{
     AgentConfig, AgentProfile, ArtifactStore, ContextPipeline, FsArtifactStore, HarnessConfig,
-    Limits, McpRegistration, QueryLoop, ToolRegistry,
+    Limits, McpRegistration, QueryLoop, ToolRegistry, admit_session,
 };
 use the_loop_llm::{LlmConfig, LlmProvider, ModelRegistry};
 use the_loop_sandbox::{SandboxBackend, SandboxConfig, SandboxNetwork, build_sandbox_backend};
@@ -89,6 +89,8 @@ pub struct AppState {
     pub invocations: std::sync::Mutex<std::collections::BTreeSet<String>>,
     /// MCP tools connected by `the-loop serve` before the first loop is built.
     mcp: Mutex<Option<McpRegistration>>,
+    /// Session ids currently holding a concurrency slot (phase 8).
+    active_sessions: Mutex<std::collections::BTreeSet<String>>,
 }
 
 impl AppState {
@@ -172,6 +174,7 @@ impl AppState {
             invocation_counter: std::sync::atomic::AtomicU64::new(0),
             invocations: std::sync::Mutex::new(std::collections::BTreeSet::new()),
             mcp: Mutex::new(None),
+            active_sessions: Mutex::new(std::collections::BTreeSet::new()),
         }))
     }
 
@@ -216,7 +219,24 @@ impl AppState {
             invocation_counter: std::sync::atomic::AtomicU64::new(0),
             invocations: std::sync::Mutex::new(std::collections::BTreeSet::new()),
             mcp: Mutex::new(None),
+            active_sessions: Mutex::new(std::collections::BTreeSet::new()),
         })
+    }
+
+    /// Take a concurrency slot for `session_id`. Idempotent for the same id.
+    pub fn try_admit(&self, session_id: &str) -> bool {
+        let mut active = self
+            .active_sessions
+            .lock()
+            .expect("active sessions lock poisoned");
+        admit_session(&mut active, session_id, self.limits.max_concurrent_sessions)
+    }
+
+    pub fn release_session(&self, session_id: &str) {
+        self.active_sessions
+            .lock()
+            .expect("active sessions lock poisoned")
+            .remove(session_id);
     }
 
     /// Store tools from [`McpManager::connect_all`] before serving.

@@ -30,6 +30,9 @@ pub struct Limits {
     /// Token estimate above which the loop writes a handoff and resets
     /// history (spec §6.2, phase 6).
     pub handoff_hard_tokens: u64,
+    /// Sessions this worker will run at once (phase 8). Further submits
+    /// are rejected.
+    pub max_concurrent_sessions: usize,
 }
 
 impl Default for Limits {
@@ -48,8 +51,26 @@ impl Default for Limits {
             max_judge_iterations: 3,
             max_parallel_workers: 4,
             handoff_hard_tokens: 200_000,
+            max_concurrent_sessions: 32,
         }
     }
+}
+
+/// Admit `session` into the worker's active set. Already-admitted ids
+/// (segment resume, replay of the same session) do not take a second slot.
+pub fn admit_session(
+    active: &mut std::collections::BTreeSet<String>,
+    session: &str,
+    max: usize,
+) -> bool {
+    if active.contains(session) {
+        return true;
+    }
+    if active.len() >= max {
+        return false;
+    }
+    active.insert(session.to_string());
+    true
 }
 
 /// Why the loop wrapped up (spec §4 table).
@@ -155,5 +176,15 @@ mod tests {
             limits.check(&st, now, &price),
             Some(StopTrigger::MaxCostUsd)
         );
+    }
+
+    #[test]
+    fn guardrail_max_concurrent_sessions() {
+        let mut active = std::collections::BTreeSet::new();
+        assert!(super::admit_session(&mut active, "a", 1));
+        assert!(super::admit_session(&mut active, "a", 1));
+        assert!(!super::admit_session(&mut active, "b", 1));
+        active.remove("a");
+        assert!(super::admit_session(&mut active, "b", 1));
     }
 }

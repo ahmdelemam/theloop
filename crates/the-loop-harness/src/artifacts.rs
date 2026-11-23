@@ -235,6 +235,38 @@ impl ArtifactStore for FsArtifactStore {
     }
 }
 
+/// Delete files under `dir` whose modified time is older than `max_age`
+/// relative to `now`. Returns how many files were removed.
+pub fn cleanup_artifacts(
+    dir: &Path,
+    max_age: std::time::Duration,
+    now: std::time::SystemTime,
+) -> Result<usize, HarnessError> {
+    if !dir.exists() {
+        return Ok(0);
+    }
+    let mut removed = 0usize;
+    for entry in walkdir::WalkDir::new(dir)
+        .into_iter()
+        .filter_map(Result::ok)
+    {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let modified = entry
+            .metadata()
+            .map_err(|e| HarnessError::Artifacts(e.to_string()))?
+            .modified()
+            .map_err(|e| HarnessError::Artifacts(e.to_string()))?;
+        if now.duration_since(modified).unwrap_or_default() > max_age {
+            std::fs::remove_file(entry.path())
+                .map_err(|e| HarnessError::Artifacts(e.to_string()))?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
 /// Convenience for tests.
 pub fn shared_fs_store(root: impl Into<PathBuf>) -> Arc<dyn ArtifactStore> {
     Arc::new(FsArtifactStore::new(root))
@@ -256,5 +288,26 @@ mod tests {
         let paths: Vec<&str> = listed.iter().map(|r| r.path.as_str()).collect();
         assert_eq!(paths, vec!["handoff.json", "reports/s1.md"]);
         assert!(store.write("sess", "../escape.txt", b"no").is_err());
+    }
+
+    #[test]
+    fn cleanup_removes_files_older_than_ttl() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("old.txt"), b"x").unwrap();
+        let now = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+        let removed =
+            cleanup_artifacts(tmp.path(), std::time::Duration::from_secs(1), now).unwrap();
+        assert_eq!(removed, 1);
+        assert!(!tmp.path().join("old.txt").exists());
+
+        std::fs::write(tmp.path().join("fresh.txt"), b"y").unwrap();
+        let kept = cleanup_artifacts(
+            tmp.path(),
+            std::time::Duration::from_secs(86_400),
+            std::time::SystemTime::now(),
+        )
+        .unwrap();
+        assert_eq!(kept, 0);
+        assert!(tmp.path().join("fresh.txt").exists());
     }
 }

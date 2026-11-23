@@ -15,6 +15,7 @@ serde_json = { workspace = true }
 serde_yaml = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
+figment = { workspace = true }
 async-trait = { workspace = true }
 tokio = { workspace = true }
 chrono = { workspace = true }

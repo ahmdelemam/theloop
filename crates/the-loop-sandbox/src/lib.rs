@@ -14,6 +14,7 @@ pub mod backend;
 pub mod docker;
 pub mod factory;
 pub mod local_fs;
+pub mod reaper;
 
 pub use backend::{
     ExecResult, ExecSpec, SandboxBackend, SandboxCreateOptions, SandboxError, SandboxHandle,
@@ -24,3 +25,4 @@ pub use factory::{
     DockerSandboxConfig, LocalFsSandboxConfig, SandboxConfig, build_sandbox_backend,
 };
 pub use local_fs::LocalFsSandboxBackend;
+pub use reaper::{LabelledSandbox, SessionView, reap_ids, should_reap};

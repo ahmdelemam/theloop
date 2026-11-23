@@ -8,3 +8,17 @@ services:
       - "9070:9070"   # admin UI — invocations, journals, cancel
     extra_hosts:
       - "host.docker.internal:host-gateway"
+
+  # Optional worker image. Default `docker compose up` stays Restate-only;
+  # `docker compose --profile worker up` builds the Dockerfile.
+  worker:
+    profiles: ["worker"]
+    build: .
+    environment:
+      - COMMANDCODE_API_KEY
+      - COMMANDCODE_API_URL
+      - THE_LOOP_CONFIG_DIR=/etc/the-loop/config
+    depends_on: [restate]
+    ports:
+      - "9080:9080"
+      - "9090:9090"

@@ -380,6 +380,9 @@ impl AgentRuntime for WorkerRuntime<'_, '_> {
             .llm_for(&self.loop_.agent.model_provider)
             .map_err(|e| HarnessError::Config(e.to_string()))?;
         let retry: RunRetryPolicy = self.app.llm_retry.clone();
+        let price = self.loop_.agent.price;
+        let provider_name = self.loop_.agent.model_provider.clone();
+        let step_name = step.to_string();
         let result: Result<Json<the_loop_types::ModelResponse>, TerminalError> = self
             .ctx
             .run({
@@ -388,12 +391,17 @@ impl AgentRuntime for WorkerRuntime<'_, '_> {
                 move || {
                     let provider = provider.clone();
                     let req = req.clone();
+                    let provider_name = provider_name.clone();
+                    let step_name = step_name.clone();
                     async move {
-                        provider
-                            .complete(req, None)
-                            .await
-                            .map(Json)
-                            .map_err(llm_to_handler)
+                        let resp = provider.complete(req, None).await.map_err(llm_to_handler)?;
+                        let cost = price.cost_usd(
+                            resp.usage.input_tokens,
+                            resp.usage.cached_input_tokens,
+                            resp.usage.output_tokens,
+                        );
+                        the_loop_harness::observe_chat(&step_name, &provider_name, &resp, cost);
+                        Ok(Json(resp))
                     }
                 }
             })
@@ -443,17 +451,26 @@ impl AgentRuntime for WorkerRuntime<'_, '_> {
                             tokio::time::timeout(timeout, tool.execute(&ctx, call.input.clone()))
                                 .await;
                         match out {
-                            Err(_elapsed) => Ok(Json(ToolResult::error(
-                                &call.id,
-                                format!("timed out after {}s", timeout.as_secs()),
-                            ))),
+                            Err(_elapsed) => {
+                                the_loop_harness::observe_tool(&call.name, &call.id, true);
+                                Ok(Json(ToolResult::error(
+                                    &call.id,
+                                    format!("timed out after {}s", timeout.as_secs()),
+                                )))
+                            }
                             Ok(Err(the_loop_harness::ToolError::Infra(msg))) => {
                                 Err(restate_sdk::prelude::HandlerError::from(
                                     the_loop_sandbox::SandboxError::Other(msg),
                                 ))
                             }
-                            Ok(Err(e)) => Ok(Json(ToolResult::error(&call.id, e.to_string()))),
-                            Ok(Ok(output)) => Ok(Json(ToolResult::ok(&call.id, output.text))),
+                            Ok(Err(e)) => {
+                                the_loop_harness::observe_tool(&call.name, &call.id, true);
+                                Ok(Json(ToolResult::error(&call.id, e.to_string())))
+                            }
+                            Ok(Ok(output)) => {
+                                the_loop_harness::observe_tool(&call.name, &call.id, false);
+                                Ok(Json(ToolResult::ok(&call.id, output.text)))
+                            }
                         }
                     }
                 }

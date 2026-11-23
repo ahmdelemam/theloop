@@ -46,6 +46,30 @@ impl Session {
         let app = self.0.clone();
         let session_id = ctx.key().to_string();
         app.record_invocation(ctx.invocation_id());
+        let admitted: Json<bool> = ctx
+            .run({
+                let app = app.clone();
+                let session_id = session_id.clone();
+                move || {
+                    let app = app.clone();
+                    let session_id = session_id.clone();
+                    async move { Ok::<_, HandlerError>(Json(app.try_admit(&session_id))) }
+                }
+            })
+            .name("guardrail.admit")
+            .await?;
+        if !admitted.into_inner() {
+            return Err(TerminalError::new(format!(
+                "max concurrent sessions ({})",
+                app.limits.max_concurrent_sessions
+            ))
+            .into());
+        }
+        let mut slot = SessionSlot {
+            app: app.clone(),
+            id: session_id.clone(),
+            release: true,
+        };
 
         let mode = msg.mode.unwrap_or(SessionMode::Direct);
         let agent_name = msg.agent.clone().unwrap_or_else(|| "main".to_string());
@@ -119,30 +143,36 @@ impl Session {
             .await
             .map_err(harness_to_handler)?;
 
-        if mode == SessionMode::Orchestrated {
+        let settled = if mode == SessionMode::Orchestrated {
             // Orchestrated from the start (phase-05 plan §mode routing): the
             // goal goes straight to the Planner — no main-loop drive, no
             // direct-mode LLM turns.
             let goal = msg.text.clone();
             run_orchestrated(&ctx, &app, &mut st, &rt, goal).await?;
-            return settle_terminal(&ctx, app.clone(), &rt, &mut st).await;
-        }
-
-        // Direct mode (the DEFAULT — no Planner call): drive the ONE loop.
-        let outcome = loop_
-            .drive(&rt, &mut st)
-            .await
-            .map_err(harness_to_handler)?;
-        if matches!(outcome, RunOutcome::Done(_)) && st.orchestrate {
-            // The main agent escalated via `escalate_to_plan`: continue with
-            // the orchestrated pipeline for the original goal on the SAME
-            // sandbox (before any terminal teardown).
-            let goal = first_user_goal(&st);
-            run_orchestrated(&ctx, &app, &mut st, &rt, goal).await?;
             settle_terminal(&ctx, app.clone(), &rt, &mut st).await
         } else {
-            settle_outcome(&ctx, app.clone(), &loop_, &mut st, &rt, outcome).await
+            // Direct mode (the DEFAULT — no Planner call): drive the ONE loop.
+            let outcome = loop_
+                .drive(&rt, &mut st)
+                .await
+                .map_err(harness_to_handler)?;
+            if matches!(outcome, RunOutcome::Done(_)) && st.orchestrate {
+                // The main agent escalated via `escalate_to_plan`: continue with
+                // the orchestrated pipeline for the original goal on the SAME
+                // sandbox (before any terminal teardown).
+                let goal = first_user_goal(&st);
+                run_orchestrated(&ctx, &app, &mut st, &rt, goal).await?;
+                settle_terminal(&ctx, app.clone(), &rt, &mut st).await
+            } else {
+                settle_outcome(&ctx, app.clone(), &loop_, &mut st, &rt, outcome).await
+            }
+        };
+        // A yielded segment stays Running and keeps its slot. Terminal
+        // runs release it (also released from sandbox teardown).
+        if st.status == TaskStatus::Running {
+            slot.release = false;
         }
+        settled
     }
 
     /// Self-invoked continuation after a segment yield (one-way send).
@@ -269,6 +299,7 @@ async fn destroy_sandbox(
     app: Arc<AppState>,
     rt: &RestateRuntime<'_, '_>,
 ) -> Result<(), HandlerError> {
+    app.release_session(ctx.key());
     let Some(handle) = rt.take_sandbox() else {
         return Ok(());
     };
@@ -428,6 +459,22 @@ fn summarize(st: &LoopState, cost_usd: f64, invocation_id: String) -> TurnSummar
         cost_usd,
         usage: st.usage,
         invocation_id,
+    }
+}
+
+/// Releases the concurrency slot when `submit` returns, unless the run
+/// yielded and must keep the slot for `resume`.
+struct SessionSlot {
+    app: Arc<AppState>,
+    id: String,
+    release: bool,
+}
+
+impl Drop for SessionSlot {
+    fn drop(&mut self) {
+        if self.release {
+            self.app.release_session(&self.id);
+        }
     }
 }
 

@@ -17,7 +17,7 @@ Phase PRs each carry a "Parent verification" section documenting what was re-che
 | 7 | [#7](https://github.com/ahmdelemam/theloop/pull/7) | Phase 5 planner+judge | ✅ merged | 122 | parent gate green; root cause of recovered-work hang documented (fixture seeding + usage folding) |
 | 8 | [#8](https://github.com/ahmdelemam/theloop/pull/8) | Phase 6 parallel DAG | ✅ merged | harness lib 29, types 17, restate lib 4, harness integration 23 | waves, worktrees, handoff, artifacts; clippy `-D warnings`. Restate server tests not re-run (no Docker on this machine) |
 | 9 | [#9](https://github.com/ahmdelemam/theloop/pull/9) | Phase 7 MCP | ✅ merged | harness lib 37, harness integration 25 (mcp 2) | stdio mock, naming, allowlist, unsafe annotations, deferred search, call timeout; clippy `-D warnings`. HTTP MCP is parsed and refused (stdio is the verified transport). Restate server tests not re-run (no Docker) |
-| 10 | — | Phase 8 production | ⏳ | — | — |
+| 10 | — | Phase 8 production | ✅ merged | harness lib 43, restate lib 5, sandbox lib 5, cli health 1, harness integration 25 | figment env override, GenAI span fields, metrics, session cap, reaper decision, health, artifact TTL; clippy `-D warnings`. Stdout JSON tracing (no OTLP collector). Docker image and Restate server tests not run (no Docker). `cargo deny` is in CI and was not run locally. Replay evals stay in phase 12 |
 | 11 | — | Phase 9 HITL | ⏳ | — | — |
 | 12 | — | Phase 10 GitOps+k3d | ⏳ | — | — |
 | 13 | — | Phase 11 memory | ⏳ | — | — |
@@ -72,7 +72,7 @@ A new session continues from here. Do this in order:
 1. **Load the workflow skill**: `skill_view(name='plan-to-stacked-prs')` — it encodes the
    whole procedure (one PR per phase, parent verification gate, delegation
    brief shape, pitfalls). Follow it.
-2. **Read this file + the phase doc** for the next phase in `plans/phase-08-production.md`.
+2. **Read this file + the phase doc** for the next phase in `plans/phase-09-hitl.md`.
 3. **Environment**: repo at `~/Code/theloop`, Rust 1.99.1 via
    `export PATH="$HOME/.cargo/bin:$PATH"`, Restate 1.6 via
    `docker compose up -d` (ingress :8080, admin :9070),
@@ -102,9 +102,8 @@ A new session continues from here. Do this in order:
    mid-phase — the work is usually recoverable from the working tree, as in
    Phase 5); bash backticks in `git commit -m` get command-substituted — write
    messages to a file and `commit -F`.
-7. **Remaining phases**: 8 production, 9 HITL, 10 GitOps+k3d, 11
-   memory, 12 evals. Phase docs list exact deliverables + tests; each is
-   its own PR.
+7. **Remaining phases**: 9 HITL, 10 GitOps+k3d, 11 memory, 12 evals.
+   Phase docs list exact deliverables + tests; each is its own PR.
 8. **Update this file at the end of every phase** (row status, test count,
    verification column) and commit it with or right after the phase PR.
 
@@ -127,3 +126,11 @@ A new session continues from here. Do this in order:
   globs match at wire time and in policy. HTTP servers are parsed and
   rejected until that transport is verified. `mcp_git_list_tools` (uvx) was
   not added. ADR-008 covers the shared-UID stdio risk.
+- Phase 8 merged. `harness.yaml` `limits:` is actually applied (it was
+  previously ignored as an unknown field). `THE_LOOP__HARNESS__LIMITS__*`
+  overrides it. Chat/tool observations use `gen_ai.*` fields and in-process
+  counters, emitted from inside `ctx.run`. `GET /health` on :9090. SIGTERM
+  and Ctrl-C shut the worker down without destroying session sandboxes.
+  The reaper decides which labelled sandboxes to destroy; it does not call
+  Docker from this machine. Images are defined in `Dockerfile` and
+  `deploy/sandbox-image/Dockerfile` and were not built here.

@@ -19,17 +19,18 @@ pub mod plan_exec;
 pub mod query_loop;
 pub mod runtime;
 pub mod state;
+pub mod telemetry;
 pub mod tools;
 pub mod worktree;
 
 pub use agents::{AgentConfig, AgentDefinition, SpawnToolConfig};
-pub use artifacts::{ArtifactStore, FsArtifactStore};
+pub use artifacts::{ArtifactStore, FsArtifactStore, cleanup_artifacts};
 pub use config::{AgentProfile, HarnessConfig, SandboxLaunchConfig};
 pub use context::{ContextHandoff, ContextPipeline, TokenBudget, apply_handoff};
 pub use error::HarnessError;
 pub use events::EventBuffer;
 pub use hooks::{Hook, HookRegistry, PreToolDecision, StopDecision};
-pub use limits::{Limits, StopTrigger};
+pub use limits::{Limits, StopTrigger, admit_session};
 pub use mcp::{McpConfig, McpManager, McpRegistration};
 pub use permissions::{Decision, PermissionMode, PermissionPolicy, Rule};
 pub use plan_exec::{DagError, chunk_steps, execute_wave_calls, topological_waves, workspace_for};
@@ -39,6 +40,7 @@ pub use runtime::{
     SubagentHandoff, SubagentReport,
 };
 pub use state::{DoomLoopDetector, DoomVerdict, FileReadLedger, LoopState, TodoItem, TodosCell};
+pub use telemetry::{Metrics, chat_attributes, global_metrics, observe_chat, observe_tool};
 pub use tools::{
     SkillEntry, SkillsIndex, Tool, ToolAnnotations, ToolContext, ToolError, ToolKind, ToolOutput,
     ToolRegistry, ToolResult, ToolSpec, ToolUse,
