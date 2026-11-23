@@ -1,0 +1,14 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../base/app
+  - ../../base/sandbox-rbac
+images:
+  - name: ghcr.io/ahmdelemam/the-loop-worker
+    newTag: latest
+patches:
+  - path: worker-replicas.yaml
+  - path: restate-resources.yaml
+    target:
+      kind: HelmRelease
+      name: restate

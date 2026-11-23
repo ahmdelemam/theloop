@@ -1,0 +1,6 @@
+creation_rules:
+  - path_regex: deploy/clusters/.*/secrets\.enc\.yaml$
+    encrypted_regex: ^(data|stringData)$
+    # Replace with the age public key from `age-keygen`. The private key
+    # stays on the operator machine and in the cluster; it is not committed.
+    age: age1replace-with-your-public-key

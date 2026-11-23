@@ -1,0 +1,74 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: the-loop-worker
+  namespace: the-loop
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: the-loop-worker
+  template:
+    metadata:
+      labels:
+        app: the-loop-worker
+    spec:
+      serviceAccountName: the-loop-worker
+      terminationGracePeriodSeconds: 120
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+      containers:
+        - name: worker
+          image: ghcr.io/ahmdelemam/the-loop-worker:latest
+          imagePullPolicy: IfNotPresent
+          args: ["serve", "--addr", "0.0.0.0:9080", "--health-addr", "0.0.0.0:9090"]
+          ports:
+            - name: worker
+              containerPort: 9080
+            - name: health
+              containerPort: 9090
+          env:
+            - name: THE_LOOP_CONFIG_DIR
+              value: /etc/the-loop/config
+            - name: COMMANDCODE_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: the-loop-secrets
+                  key: commandcode_api_key
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: health
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: health
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sleep", "10"]
+          volumeMounts:
+            - name: config
+              mountPath: /etc/the-loop/config
+            - name: prompts
+              mountPath: /etc/the-loop/config/prompts
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 1Gi
+      volumes:
+        - name: config
+          configMap:
+            name: the-loop-config
+        - name: prompts
+          configMap:
+            name: the-loop-prompts

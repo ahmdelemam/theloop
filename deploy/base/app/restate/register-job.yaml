@@ -1,0 +1,24 @@
+# Registers the worker after Restate is up. Idempotent without --force.
+# The local overlay adds --force so a rebuilt endpoint can be rediscovered.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: restate-register
+  namespace: the-loop
+spec:
+  backoffLimit: 20
+  ttlSecondsAfterFinished: 600
+  template:
+    spec:
+      restartPolicy: OnFailure
+      containers:
+        - name: register
+          image: docker.restate.dev/restatedev/restate-cli:1.6.2
+          env:
+            - name: RESTATE_ADMIN_URL
+              value: http://restate.the-loop.svc:9070
+          args:
+            - deployments
+            - register
+            - --yes
+            - http://the-loop-worker.the-loop.svc:9080

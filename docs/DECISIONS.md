@@ -79,7 +79,10 @@ RBAC, or Flux reconciliation.
 **Decision:** Flux reconciles `deploy/` into a k3d cluster locally; production
 uses the same overlays. Compose remains the fast dev path.
 **Consequences:** Two integration surfaces maintained (compose + k3d); the
-same manifests exercise both, so drift is caught locally.
+same manifests exercise both, so drift is caught locally. The sandbox
+Role is reserved for a Kubernetes Job backend. The worker binary still
+implements `docker` and `local_fs` only, so production does not mount a
+Docker socket and does not pretend that backend exists.
 
 ## ADR-007: One agent loop over `AgentRuntime`
 **Status:** Accepted

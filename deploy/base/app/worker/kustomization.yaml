@@ -1,0 +1,26 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: the-loop
+resources:
+  - serviceaccount.yaml
+  - deployment.yaml
+  - service.yaml
+configMapGenerator:
+  - name: the-loop-config
+    files:
+      - llm.yaml=../../../../config/llm.yaml
+      - models.yaml=../../../../config/models.yaml
+      - sandbox.yaml=../../../../config/sandbox.yaml
+      - harness.yaml=../../../../config/harness.yaml
+      - agents.yaml=../../../../config/agents.yaml
+      - mcp.yaml=../../../../config/mcp.yaml
+      - memory.yaml=../../../../config/memory.yaml
+  - name: the-loop-prompts
+    files:
+      - main.md=../../../../config/prompts/main.md
+      - explore.md=../../../../config/prompts/explore.md
+      - implement.md=../../../../config/prompts/implement.md
+      - judge.md=../../../../config/prompts/judge.md
+      - planner.md=../../../../config/prompts/planner.md
+generatorOptions:
+  disableNameSuffixHash: true

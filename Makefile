@@ -1,4 +1,4 @@
-.PHONY: build test lint fmt compose-up compose-down cluster-up cluster-down
+.PHONY: build test lint fmt compose-up compose-down cluster-up cluster-down manifests
 
 build:
 	cargo build --workspace
@@ -20,6 +20,10 @@ compose-down:
 
 cluster-up:
 	bash deploy/scripts/k3d-create.sh
+	bash deploy/scripts/flux-bootstrap-local.sh
 
 cluster-down:
-	k3d cluster delete the-loop
+	bash deploy/scripts/k3d-delete.sh
+
+manifests:
+	bash deploy/scripts/render.sh

@@ -1,0 +1,27 @@
+# Host Docker socket so the local worker can start session sandboxes.
+# Production does not apply this patch.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: the-loop-worker
+  namespace: the-loop
+spec:
+  template:
+    spec:
+      securityContext:
+        runAsNonRoot: false
+        runAsUser: 0
+        runAsGroup: 0
+      containers:
+        - name: worker
+          env:
+            - name: THE_LOOP_SANDBOX_BACKEND
+              value: docker
+          volumeMounts:
+            - name: docker-sock
+              mountPath: /var/run/docker.sock
+      volumes:
+        - name: docker-sock
+          hostPath:
+            path: /var/run/docker.sock
+            type: Socket

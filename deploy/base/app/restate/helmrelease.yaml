@@ -1,0 +1,42 @@
+# Restate 1.6 line. Chart and image are pinned to 1.6.2 (the 1.6 patch
+# that publishes image.tag). Compose keeps the floating 1.6 tag for local
+# docker-only dev. The chart source lives in flux-system (source.yaml).
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: restate
+  namespace: the-loop
+spec:
+  interval: 10m
+  timeout: 10m
+  releaseName: restate
+  chart:
+    spec:
+      chart: restate-helm
+      version: "1.6.2"
+      sourceRef:
+        kind: OCIRepository
+        name: restate-helm
+        namespace: flux-system
+      interval: 1h
+  values:
+    image:
+      tag: "1.6.2"
+    service:
+      type: ClusterIP
+    storage:
+      size: 8Gi
+    resources:
+      requests:
+        cpu: 100m
+        memory: 512Mi
+      limits:
+        cpu: "1"
+        memory: 1Gi
+    env:
+      - name: RESTATE_LOG_FORMAT
+        value: json
+      - name: RESTATE_CLUSTER_NAME
+        value: the-loop
+      - name: RESTATE_ROCKSDB_TOTAL_MEMORY_SIZE
+        value: 256Mi

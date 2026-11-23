@@ -1,12 +1,32 @@
-# k3d cluster for the-loop integration tests (Phase 10).
+# k3d cluster for the-loop (phase 10). The registry is created by
+# deploy/scripts/k3d-create.sh and reused across cluster recreates.
 apiVersion: k3d.io/v1alpha5
 kind: Simple
-name: the-loop
+metadata:
+  name: the-loop
 servers: 1
-agents: 2
-kubeAPI:
-  host: "127.0.0.1"
-  hostPort: "6445"
+agents: 1
+ports:
+  - port: 8080:8080
+    nodeFilters:
+      - loadbalancer
+  - port: 9070:9070
+    nodeFilters:
+      - loadbalancer
+volumes:
+  # Local DockerSandboxBackend only. The socket is on agent nodes; the
+  # server node keeps the control-plane taint so the worker lands here.
+  - volume: /var/run/docker.sock:/var/run/docker.sock
+    nodeFilters:
+      - agent:*
+registries:
+  use:
+    - k3d-the-loop-registry.localhost:5111
 options:
   k3d:
     wait: true
+  k3s:
+    extraArgs:
+      - arg: --disable=traefik
+        nodeFilters:
+          - server:*
