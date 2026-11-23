@@ -18,7 +18,7 @@ Phase PRs each carry a "Parent verification" section documenting what was re-che
 | 8 | [#8](https://github.com/ahmdelemam/theloop/pull/8) | Phase 6 parallel DAG | ✅ merged | harness lib 29, types 17, restate lib 4, harness integration 23 | waves, worktrees, handoff, artifacts; clippy `-D warnings`. Restate server tests not re-run (no Docker on this machine) |
 | 9 | [#9](https://github.com/ahmdelemam/theloop/pull/9) | Phase 7 MCP | ✅ merged | harness lib 37, harness integration 25 (mcp 2) | stdio mock, naming, allowlist, unsafe annotations, deferred search, call timeout; clippy `-D warnings`. HTTP MCP is parsed and refused (stdio is the verified transport). Restate server tests not re-run (no Docker) |
 | 10 | [#10](https://github.com/ahmdelemam/theloop/pull/10) | Phase 8 production | ✅ merged | harness lib 43, restate lib 5, sandbox lib 5, cli health 1, harness integration 25 | figment env override, GenAI span fields, metrics, session cap, reaper decision, health, artifact TTL; clippy `-D warnings`. Stdout JSON tracing (no OTLP collector). Docker image and Restate server tests not run (no Docker). `cargo deny` is in CI and was not run locally. Replay evals stay in phase 12 |
-| 11 | — | Phase 9 HITL | ⏳ | — | — |
+| 11 | [#11](https://github.com/ahmdelemam/theloop/pull/11) | Phase 9 HITL | ✅ merged | harness lib 48, restate lib 6, types 17, cli 2, harness integration 25 | awakeable approval path, shared approve (no state write), 24h timeout, rejection observation, session allow list, request_approval, cancel query parser; clippy `-D warnings`. Awakeable/timeout/cancel integration tests not run (no Docker/Restate). Worker approvals stay auto-approve |
 | 12 | — | Phase 10 GitOps+k3d | ⏳ | — | — |
 | 13 | — | Phase 11 memory | ⏳ | — | — |
 | 14 | — | Phase 12 evals | ⏳ | — | — |
@@ -72,7 +72,7 @@ A new session continues from here. Do this in order:
 1. **Load the workflow skill**: `skill_view(name='plan-to-stacked-prs')` — it encodes the
    whole procedure (one PR per phase, parent verification gate, delegation
    brief shape, pitfalls). Follow it.
-2. **Read this file + the phase doc** for the next phase in `plans/phase-09-hitl.md`.
+2. **Read this file + the phase doc** for the next phase in `plans/phase-10-gitops-k3d.md`.
 3. **Environment**: repo at `~/Code/theloop`, Rust 1.99.1 via
    `export PATH="$HOME/.cargo/bin:$PATH"`, Restate 1.6 via
    `docker compose up -d` (ingress :8080, admin :9070),
@@ -102,7 +102,7 @@ A new session continues from here. Do this in order:
    mid-phase — the work is usually recoverable from the working tree, as in
    Phase 5); bash backticks in `git commit -m` get command-substituted — write
    messages to a file and `commit -F`.
-7. **Remaining phases**: 9 HITL, 10 GitOps+k3d, 11 memory, 12 evals.
+7. **Remaining phases**: 10 GitOps+k3d, 11 memory, 12 evals.
    Phase docs list exact deliverables + tests; each is its own PR.
 8. **Update this file at the end of every phase** (row status, test count,
    verification column) and commit it with or right after the phase PR.
@@ -134,3 +134,13 @@ A new session continues from here. Do this in order:
   The reaper decides which labelled sandboxes to destroy; it does not call
   Docker from this machine. Images are defined in `Dockerfile` and
   `deploy/sandbox-image/Dockerfile` and were not built here.
+- Phase 9 merged. Destructive and `ask` rules suspend on a Restate
+  awakeable (`approval_timeout_secs`, default 24h). The shared
+  `Session/approve` handler resolves that awakeable and does not write
+  state; the exclusive handler clears `pending_approval`. A rejection is
+  an `is_error` tool result. `--remember` stores the tool name on the
+  session header so a later segment skips the ask. `request_approval` is
+  a durable tool. `the-loop cancel` queries the admin API for the
+  in-flight invocation. Awakeable, timeout, and cancel integration tests
+  were not run (no Docker or Restate). Subagent workers still
+  auto-approve. ADR-009.
