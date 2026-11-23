@@ -6,6 +6,7 @@ pub mod escalate_to_plan;
 pub mod git_diff;
 pub mod glob_search;
 pub mod grep;
+pub mod memory;
 pub mod output;
 pub mod read_file;
 pub mod registry;

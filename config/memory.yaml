@@ -1,6 +1,30 @@
-# Memory store (Phase 11).
-store: postgres             # postgres | sqlite | file | mem0 | zep
+# Memory store. `file` is the implemented backend (JSONL under the root).
+# postgres, sqlite, mem0, and zep are reserved names and fail at startup
+# until a build can run them.
+store: file
+
+file:
+  root: ./artifacts/memory
+
 postgres:
   url_env: THE_LOOP_DATABASE_URL
+
 sqlite:
   path: ./artifacts/memory.db
+
+scope:
+  tenant_id: local
+  user_id: local
+
+consolidation:
+  every_n_turns: 0
+  episode_ttl_days: 90
+  fact_ttl_days: 365
+
+recall:
+  top_k: 8
+  max_tokens: 2000
+
+injection:
+  auto_inject_on_turn: false
+  memory_index_max_lines: 200

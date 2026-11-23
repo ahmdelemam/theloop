@@ -10,6 +10,7 @@ description = "the-loop-harness — QueryLoop, tools, permissions, context pipel
 the-loop-types = { workspace = true }
 the-loop-llm = { workspace = true }
 the-loop-sandbox = { workspace = true }
+the-loop-memory = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_yaml = { workspace = true }

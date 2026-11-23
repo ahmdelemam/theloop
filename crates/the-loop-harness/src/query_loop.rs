@@ -79,6 +79,9 @@ impl QueryLoop {
         // The main loop may spawn subagents (phase-04); the tool enum comes
         // from the loaded agents.yaml. Budget slicing uses this loop's limits.
         tool_registry.enable_spawning(agents.clone(), cfg.limits.clone(), agent.price);
+        let memory = the_loop_memory::open_config(repo_root)
+            .map_err(|e| HarnessError::Config(e.to_string()))?;
+        tool_registry.enable_memory(memory);
         // Startup validation: a tool-name typo in agents.yaml fails here.
         agents.validate(&tool_registry)?;
         let permissions = Arc::new(PermissionPolicy::new(PermissionMode::Default));

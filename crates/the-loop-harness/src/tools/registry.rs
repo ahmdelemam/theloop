@@ -30,6 +30,8 @@ pub struct ToolRegistry {
     /// Spawning config (agents + parent limits/price) — set by
     /// [`ToolRegistry::enable_spawning`]; the durable dispatch path needs it.
     spawn: Option<SpawnToolConfig>,
+    /// Cross-session memory (phase 11). Absent until [`ToolRegistry::enable_memory`].
+    memory: Option<std::sync::Arc<crate::tools::memory::MemoryHandle>>,
     /// MCP tools hidden behind `search_tools` (phase 7). Shared with child
     /// registries so an activation lasts for the session.
     deferred: Option<Arc<crate::mcp::DeferredTools>>,
@@ -42,6 +44,7 @@ impl ToolRegistry {
             skills,
             spawn: None,
             deferred: None,
+            memory: None,
         }
     }
 
@@ -105,6 +108,26 @@ impl ToolRegistry {
         self.register(Arc::new(SpawnSubagentTool::new(&types)));
     }
 
+    /// Register `remember`, `recall`, and `search_memory` on this registry.
+    pub fn enable_memory(&mut self, opened: the_loop_memory::OpenedMemory) {
+        let handle = std::sync::Arc::new(crate::tools::memory::MemoryHandle {
+            store: opened.store,
+            tenant_id: opened.tenant_id,
+            user_id: opened.user_id,
+        });
+        self.memory = Some(handle.clone());
+        self.register(Arc::new(crate::tools::memory::RememberTool::new(
+            handle.clone(),
+        )));
+        self.register(Arc::new(crate::tools::memory::RecallTool::new(
+            handle.clone(),
+            false,
+        )));
+        self.register(Arc::new(crate::tools::memory::RecallTool::new(
+            handle, true,
+        )));
+    }
+
     /// Registered tool names (deterministic order) — used to validate
     /// `config/agents.yaml` allow/deny lists at startup.
     pub fn names(&self) -> Vec<String> {
@@ -132,6 +155,7 @@ impl ToolRegistry {
             skills: self.skills.clone(),
             spawn: None,
             deferred: self.deferred.clone(),
+            memory: self.memory.clone(),
         };
         for (name, tool) in &self.tools {
             if name == "spawn_subagent" {

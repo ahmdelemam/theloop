@@ -1,6 +1,13 @@
-//! the-loop-memory: tiered agent memory behind the `MemoryStore` trait.
-//!
-//! Postgres+pgvector default; sqlite/file for local. Phase 11.
+//! File-backed agent memory. Postgres, sqlite, Mem0, and Zep are named in
+//! config and refused here: this crate only ships the store the tests run.
 
-/// Placeholder removed as phases land. See `plans/phase-11-agent-memory.md`.
-pub fn placeholder() {}
+mod factory;
+mod file;
+mod types;
+
+pub use factory::{OpenedMemory, open_config};
+pub use file::FileMemoryStore;
+pub use types::{
+    EpisodeRecord, MemoryError, MemoryKind, MemoryRecord, MemoryScope, MemoryStore,
+    MemoryWriteAction, RecallOptions, SemanticFact, apply_extraction,
+};
