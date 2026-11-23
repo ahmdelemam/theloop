@@ -14,7 +14,7 @@ use std::time::Duration;
 use restate_sdk::prelude::RunRetryPolicy;
 use the_loop_harness::{
     AgentConfig, AgentProfile, ArtifactStore, ContextPipeline, FsArtifactStore, HarnessConfig,
-    Limits, QueryLoop, ToolRegistry,
+    Limits, McpRegistration, QueryLoop, ToolRegistry,
 };
 use the_loop_llm::{LlmConfig, LlmProvider, ModelRegistry};
 use the_loop_sandbox::{SandboxBackend, SandboxConfig, SandboxNetwork, build_sandbox_backend};
@@ -87,6 +87,8 @@ pub struct AppState {
     pub invocation_counter: std::sync::atomic::AtomicU64,
     /// Distinct invocation ids seen (segment tests).
     pub invocations: std::sync::Mutex<std::collections::BTreeSet<String>>,
+    /// MCP tools connected by `the-loop serve` before the first loop is built.
+    mcp: Mutex<Option<McpRegistration>>,
 }
 
 impl AppState {
@@ -169,6 +171,7 @@ impl AppState {
             sandbox_retry: sandbox_retry_policy(),
             invocation_counter: std::sync::atomic::AtomicU64::new(0),
             invocations: std::sync::Mutex::new(std::collections::BTreeSet::new()),
+            mcp: Mutex::new(None),
         }))
     }
 
@@ -212,7 +215,13 @@ impl AppState {
             sandbox_retry: sandbox_retry_policy(),
             invocation_counter: std::sync::atomic::AtomicU64::new(0),
             invocations: std::sync::Mutex::new(std::collections::BTreeSet::new()),
+            mcp: Mutex::new(None),
         })
+    }
+
+    /// Store tools from [`McpManager::connect_all`] before serving.
+    pub fn set_mcp(&self, registration: McpRegistration) {
+        *self.mcp.lock().expect("mcp lock poisoned") = Some(registration);
     }
 
     /// Test hook: replace the spawnable agent definitions (phase-04 tests
@@ -306,6 +315,9 @@ impl AppState {
         if max_turns != self.limits.max_turns {
             loop_.limits.max_turns = max_turns;
         }
+        if let Some(reg) = self.mcp.lock().expect("mcp lock poisoned").clone() {
+            loop_.attach_mcp(&reg);
+        }
         let arc = Arc::new(loop_);
         self.loops
             .lock()
@@ -328,12 +340,15 @@ impl AppState {
         {
             return Ok(l.clone());
         }
-        let loop_ = QueryLoop::from_config_for_subagent(
+        let mut loop_ = QueryLoop::from_config_for_subagent(
             &self.repo_root,
             agent_type,
             self.artifacts.clone(),
         )
         .map_err(|e| e.to_string())?;
+        if let Some(reg) = self.mcp.lock().expect("mcp lock poisoned").clone() {
+            loop_.attach_mcp(&reg);
+        }
         let arc = Arc::new(loop_);
         self.subagent_loops
             .lock()

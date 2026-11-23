@@ -26,6 +26,8 @@ regex = { workspace = true }
 sha2 = { workspace = true }
 futures = { workspace = true }
 jsonschema = "0.28"
+rmcp = { version = "=3.11.0", features = ["client", "transport-child-process", "transport-io", "schemars"] }
+schemars = "1"
 
 [dev-dependencies]
 tempfile = { workspace = true }

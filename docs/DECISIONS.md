@@ -89,3 +89,17 @@ same manifests exercise both, so drift is caught locally.
 in `plans/agent-loop-spec.md`.
 **Consequences:** Every runtime change lands in one place; spec conformance
 tests (spec §14) run against both runtimes.
+
+## ADR-008: MCP stdio servers share the worker UID
+**Status:** Accepted
+**Context:** Phase 7 connects local MCP servers over stdio. A subprocess
+started by the worker can read the worker's files and, if it inherited the
+environment, provider credentials.
+**Decision:** Stdio MCP servers run as the same user as the worker. The
+subprocess environment is an explicit allowlist (`env_clear`, then the
+server's `env` map with `${VAR}` expansion). Server commands pin a version.
+Remote OAuth is deferred. Workspace-touching servers should later move
+inside the session sandbox; this phase does not.
+**Consequences:** A compromised or malicious stdio server can act as the
+worker user. Operators keep the server list short and do not pass secret
+env vars the tool does not need.

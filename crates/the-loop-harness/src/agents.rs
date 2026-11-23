@@ -75,7 +75,15 @@ impl AgentDefinition {
             if name == "spawn_subagent" {
                 continue;
             }
-            if !self.allow.iter().any(|a| a == &name) && !self.deny.iter().any(|d| d == &name) {
+            if !self
+                .allow
+                .iter()
+                .any(|a| crate::mcp::tool_name_matches(a, &name))
+                && !self
+                    .deny
+                    .iter()
+                    .any(|d| crate::mcp::tool_name_matches(d, &name))
+            {
                 if let Ok(next) = p.clone().deny_rule(&name) {
                     p = next;
                 }

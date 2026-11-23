@@ -1,0 +1,7 @@
+# MCP servers (phase 7). Empty by default — `the-loop serve` connects
+# each entry at startup. `optional: true` logs a failure and continues.
+#
+# Stdio servers get ONLY the `env` map below (the worker env is not inherited).
+# Pin command versions; do not use a floating `npx -y`.
+defer_threshold: 20
+servers: {}

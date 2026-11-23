@@ -126,8 +126,14 @@ async fn run(command: Command) -> anyhow::Result<()> {
             } else {
                 the_loop_restate::AppState::load(&repo_root).map_err(anyhow::Error::msg)?
             };
+            let mcp_cfg = the_loop_harness::McpConfig::load(&repo_root.join("config/mcp.yaml"))
+                .map_err(anyhow::Error::msg)?;
+            let mcp = the_loop_harness::McpManager::connect_all(&mcp_cfg)
+                .await
+                .map_err(anyhow::Error::msg)?;
+            app.set_mcp(mcp.registration().clone());
             let addr: std::net::SocketAddr = addr.parse()?;
-            let serve = tokio::spawn(async move {
+            let mut serve = tokio::spawn(async move {
                 the_loop_restate::serve(app, addr).await;
             });
             if register {
@@ -164,7 +170,16 @@ async fn run(command: Command) -> anyhow::Result<()> {
                 }
             }
             println!("the-loop worker listening on {addr}");
-            serve.await?;
+            tokio::select! {
+                res = &mut serve => {
+                    res?;
+                }
+                _ = tokio::signal::ctrl_c() => {
+                    eprintln!("shutting down");
+                    serve.abort();
+                }
+            }
+            mcp.shutdown().await;
             Ok(())
         }
         Command::Run {

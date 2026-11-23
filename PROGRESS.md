@@ -16,7 +16,7 @@ Phase PRs each carry a "Parent verification" section documenting what was re-che
 | 6 | [#6](https://github.com/ahmdelemam/theloop/pull/6) | Phase 4 subagents | ✅ merged | 115 | live 7-turn explore run through real gateway |
 | 7 | [#7](https://github.com/ahmdelemam/theloop/pull/7) | Phase 5 planner+judge | ✅ merged | 122 | parent gate green; root cause of recovered-work hang documented (fixture seeding + usage folding) |
 | 8 | [#8](https://github.com/ahmdelemam/theloop/pull/8) | Phase 6 parallel DAG | ✅ merged | harness lib 29, types 17, restate lib 4, harness integration 23 | waves, worktrees, handoff, artifacts; clippy `-D warnings`. Restate server tests not re-run (no Docker on this machine) |
-| 9 | — | Phase 7 MCP | ⏳ | — | — |
+| 9 | — | Phase 7 MCP | ✅ merged | harness lib 37, harness integration 25 (mcp 2) | stdio mock, naming, allowlist, unsafe annotations, deferred search, call timeout; clippy `-D warnings`. HTTP MCP is parsed and refused (stdio is the verified transport). Restate server tests not re-run (no Docker) |
 | 10 | — | Phase 8 production | ⏳ | — | — |
 | 11 | — | Phase 9 HITL | ⏳ | — | — |
 | 12 | — | Phase 10 GitOps+k3d | ⏳ | — | — |
@@ -72,7 +72,7 @@ A new session continues from here. Do this in order:
 1. **Load the workflow skill**: `skill_view(name='plan-to-stacked-prs')` — it encodes the
    whole procedure (one PR per phase, parent verification gate, delegation
    brief shape, pitfalls). Follow it.
-2. **Read this file + the phase doc** for the next phase in `plans/phase-07-mcp.md`.
+2. **Read this file + the phase doc** for the next phase in `plans/phase-08-production.md`.
 3. **Environment**: repo at `~/Code/theloop`, Rust 1.99.1 via
    `export PATH="$HOME/.cargo/bin:$PATH"`, Restate 1.6 via
    `docker compose up -d` (ingress :8080, admin :9070),
@@ -102,7 +102,7 @@ A new session continues from here. Do this in order:
    mid-phase — the work is usually recoverable from the working tree, as in
    Phase 5); bash backticks in `git commit -m` get command-substituted — write
    messages to a file and `commit -F`.
-7. **Remaining phases**: 7 MCP, 8 production, 9 HITL, 10 GitOps+k3d, 11
+7. **Remaining phases**: 8 production, 9 HITL, 10 GitOps+k3d, 11
    memory, 12 evals. Phase docs list exact deliverables + tests; each is
    its own PR.
 8. **Update this file at the end of every phase** (row status, test count,
@@ -121,3 +121,9 @@ A new session continues from here. Do this in order:
   system prompt plus `load_skill`. Docker sandboxes have no host checkout,
   so parallel writers there stay on the shared workspace. Restate
   integration tests were not re-run here (no Docker).
+- Phase 7 merged. Stdio MCP via rmcp 3.11 (`config/mcp.yaml`, explicit env
+  allowlist, `mcp__{server}__{tool}` names, unsafe annotation defaults,
+  `search_tools` above `defer_threshold`, Ctrl-C shutdown). Subagent allow
+  globs match at wire time and in policy. HTTP servers are parsed and
+  rejected until that transport is verified. `mcp_git_list_tools` (uvx) was
+  not added. ADR-008 covers the shared-UID stdio risk.

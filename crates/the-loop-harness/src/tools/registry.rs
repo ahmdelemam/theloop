@@ -30,6 +30,9 @@ pub struct ToolRegistry {
     /// Spawning config (agents + parent limits/price) — set by
     /// [`ToolRegistry::enable_spawning`]; the durable dispatch path needs it.
     spawn: Option<SpawnToolConfig>,
+    /// MCP tools hidden behind `search_tools` (phase 7). Shared with child
+    /// registries so an activation lasts for the session.
+    deferred: Option<Arc<crate::mcp::DeferredTools>>,
 }
 
 impl ToolRegistry {
@@ -38,6 +41,7 @@ impl ToolRegistry {
             tools: BTreeMap::new(),
             skills,
             spawn: None,
+            deferred: None,
         }
     }
 
@@ -63,6 +67,23 @@ impl ToolRegistry {
         self.tools.insert(tool.spec().name.clone(), tool);
     }
 
+    /// Register MCP tools. Above `defer_threshold`, only `search_tools` is
+    /// visible until a query activates matches. Returns whether loading was
+    /// deferred.
+    pub fn register_mcp(&mut self, tools: Vec<Arc<dyn Tool>>, defer_threshold: usize) -> bool {
+        if tools.len() > defer_threshold {
+            let deferred = Arc::new(crate::mcp::DeferredTools::new(tools));
+            self.register(Arc::new(crate::mcp::SearchTools::new(deferred.clone())));
+            self.deferred = Some(deferred);
+            true
+        } else {
+            for tool in tools {
+                self.register(tool);
+            }
+            false
+        }
+    }
+
     /// Enable `spawn_subagent` (phase-04 plan): registers the tool with an
     /// `agent_type` enum from the loaded agents.yaml and stores the spawn
     /// config the durable dispatch path needs (budget slicing, depth gate).
@@ -84,7 +105,17 @@ impl ToolRegistry {
     /// Registered tool names (deterministic order) — used to validate
     /// `config/agents.yaml` allow/deny lists at startup.
     pub fn names(&self) -> Vec<String> {
-        self.tools.keys().cloned().collect()
+        let mut names: Vec<String> = self.tools.keys().cloned().collect();
+        if let Some(deferred) = &self.deferred {
+            for tool in deferred.active_tools() {
+                let name = tool.spec().name.clone();
+                if !names.iter().any(|n| n == &name) {
+                    names.push(name);
+                }
+            }
+        }
+        names.sort();
+        names
     }
 
     /// The child's registry (phase-04 plan §Worker): identical tools MINUS
@@ -97,6 +128,7 @@ impl ToolRegistry {
             tools: BTreeMap::new(),
             skills: self.skills.clone(),
             spawn: None,
+            deferred: self.deferred.clone(),
         };
         for (name, tool) in &self.tools {
             if name == "spawn_subagent" {
@@ -117,6 +149,11 @@ impl ToolRegistry {
         known.push("spawn_subagent".to_string());
         known.push("escalate_to_plan".to_string());
         for tool in def.allow.iter().chain(def.deny.iter()) {
+            // Globs and MCP names are resolved when servers connect. An
+            // optional server may contribute no tools at validation time.
+            if tool.contains('*') || tool.starts_with("mcp__") {
+                continue;
+            }
             if !known.iter().any(|k| k == tool) {
                 return Err(HarnessError::Config(format!(
                     "unknown tool `{tool}` (known: {})",
@@ -128,7 +165,10 @@ impl ToolRegistry {
     }
 
     pub fn get(&self, name: &str) -> Option<&Arc<dyn Tool>> {
-        self.tools.get(name)
+        if let Some(tool) = self.tools.get(name) {
+            return Some(tool);
+        }
+        self.deferred.as_ref().and_then(|d| d.get(name))
     }
 
     pub fn skills(&self) -> &Arc<SkillsIndex> {
@@ -138,15 +178,33 @@ impl ToolRegistry {
     /// Wire specs, sorted by name (spec §6.1), filtered by the agent's tool
     /// allowlist when one is set.
     pub fn wire_tools(&self, allowlist: Option<&[String]>) -> Vec<ToolSpecWire> {
-        self.tools
+        let mut entries: Vec<(String, Arc<dyn Tool>)> = self
+            .tools
             .iter()
+            .map(|(name, tool)| (name.clone(), tool.clone()))
+            .collect();
+        if let Some(deferred) = &self.deferred {
+            for tool in deferred.active_tools() {
+                let name = tool.spec().name.clone();
+                if !entries.iter().any(|(n, _)| n == &name) {
+                    entries.push((name, tool));
+                }
+            }
+        }
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        entries
+            .into_iter()
             .filter(|(name, _)| {
                 allowlist
-                    .map(|allowed| allowed.iter().any(|a| a == *name))
+                    .map(|allowed| {
+                        allowed
+                            .iter()
+                            .any(|pattern| crate::mcp::tool_name_matches(pattern, name))
+                    })
                     .unwrap_or(true)
             })
             .map(|(name, tool)| ToolSpecWire {
-                name: name.clone(),
+                name,
                 description: tool.spec().description.clone(),
                 parameters: tool.spec().input_schema.clone(),
             })
@@ -582,4 +640,113 @@ fn risk_of(spec: &crate::tools::spec::ToolSpec) -> RiskLevel {
 
 fn preview(text: &str) -> String {
     text.chars().take(200).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agents::AgentDefinition;
+    use crate::permissions::Decision;
+    use crate::tools::spec::{ToolAnnotations, ToolError, ToolKind, ToolOutput, ToolSpec};
+    use the_loop_types::WorkspaceMode;
+
+    struct Named {
+        spec: ToolSpec,
+    }
+
+    impl Named {
+        fn new(name: &str) -> Self {
+            Self {
+                spec: ToolSpec {
+                    name: name.to_string(),
+                    description: format!("tool {name}"),
+                    input_schema: serde_json::json!({"type": "object"}),
+                    annotations: ToolAnnotations {
+                        read_only: false,
+                        destructive: true,
+                        idempotent: false,
+                        open_world: true,
+                    },
+                    kind: ToolKind::Local,
+                    timeout: std::time::Duration::from_secs(5),
+                    max_output_tokens: 100,
+                },
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Tool for Named {
+        fn spec(&self) -> &ToolSpec {
+            &self.spec
+        }
+        async fn execute(
+            &self,
+            _ctx: &ToolContext,
+            _args: serde_json::Value,
+        ) -> Result<ToolOutput, ToolError> {
+            Ok(ToolOutput::new("ok"))
+        }
+    }
+
+    #[test]
+    fn deferred_loading_threshold() {
+        let mut registry = ToolRegistry::new(Arc::new(SkillsIndex::default()));
+        let tools: Vec<Arc<dyn Tool>> = (0..21)
+            .map(|i| Arc::new(Named::new(&format!("mcp__s__t{i:02}"))) as Arc<dyn Tool>)
+            .collect();
+        assert!(registry.register_mcp(tools, 20));
+        assert_eq!(registry.names(), vec!["search_tools".to_string()]);
+        assert!(registry.get("mcp__s__t00").is_none());
+        let deferred = registry.deferred.clone().unwrap();
+        let activated = deferred.activate("t00");
+        assert_eq!(activated, vec!["mcp__s__t00".to_string()]);
+        assert!(registry.names().contains(&"mcp__s__t00".to_string()));
+        assert!(registry.get("mcp__s__t00").is_some());
+        let wired = registry.wire_tools(Some(&["mcp__s__*".to_string()]));
+        assert!(wired.iter().any(|t| t.name == "mcp__s__t00"));
+        assert!(!wired.iter().any(|t| t.name == "search_tools"));
+    }
+
+    #[test]
+    fn glob_allowlist_wires_matching_tools() {
+        let mut registry = ToolRegistry::new(Arc::new(SkillsIndex::default()));
+        registry.register(Arc::new(Named::new("mcp__git__status")));
+        registry.register(Arc::new(Named::new("mcp__slack__post")));
+        let allow = vec!["mcp__git__*".to_string()];
+        let wired: Vec<_> = registry
+            .wire_tools(Some(&allow))
+            .into_iter()
+            .map(|t| t.name)
+            .collect();
+        assert_eq!(wired, vec!["mcp__git__status".to_string()]);
+
+        let def = AgentDefinition {
+            description: "t".into(),
+            model: "fast".into(),
+            system_prompt_file: "p.md".into(),
+            workspace: WorkspaceMode::Shared,
+            allow: allow.clone(),
+            deny: Vec::new(),
+            max_turns: 2,
+            report_max_tokens: 100,
+        };
+        let policy = def.policy_denying_others(&registry);
+        let git = registry.get("mcp__git__status").unwrap().spec().clone();
+        let slack = registry.get("mcp__slack__post").unwrap().spec().clone();
+        let call = |name: &str| ToolUse {
+            id: "1".into(),
+            name: name.into(),
+            input: serde_json::json!({}),
+        };
+        assert!(matches!(
+            policy.decide(&git, &call("mcp__git__status")),
+            Decision::Allow
+        ));
+        assert!(matches!(
+            policy.decide(&slack, &call("mcp__slack__post")),
+            Decision::Deny(_)
+        ));
+        assert!(registry.validate_agent_tools(&def).is_ok());
+    }
 }

@@ -152,6 +152,20 @@ impl QueryLoop {
         })
     }
 
+    /// Merge MCP tools discovered at startup. No-op when the registry is
+    /// already shared (loops are attached before they are cached).
+    pub fn attach_mcp(&mut self, reg: &crate::mcp::McpRegistration) {
+        let Some(registry) = Arc::get_mut(&mut self.registry) else {
+            return;
+        };
+        if registry.register_mcp(reg.tools.clone(), reg.defer_threshold)
+            && !reg.prompt_note.is_empty()
+        {
+            self.agent.system_prompt.push_str("\n\n");
+            self.agent.system_prompt.push_str(&reg.prompt_note);
+        }
+    }
+
     /// Construct a loop directly (tests). Spawning is OFF unless the caller
     /// registered the spawn tool via [`ToolRegistry::enable_spawning`]; use
     /// [`QueryLoop::with_agents`] to attach the definitions.
