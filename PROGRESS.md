@@ -16,7 +16,7 @@ Phase PRs each carry a "Parent verification" section documenting what was re-che
 | 6 | [#6](https://github.com/ahmdelemam/theloop/pull/6) | Phase 4 subagents | ✅ merged | 115 | live 7-turn explore run through real gateway |
 | 7 | [#7](https://github.com/ahmdelemam/theloop/pull/7) | Phase 5 planner+judge | ✅ merged | 122 | parent gate green; root cause of recovered-work hang documented (fixture seeding + usage folding) |
 | 8 | [#8](https://github.com/ahmdelemam/theloop/pull/8) | Phase 6 parallel DAG | ✅ merged | harness lib 29, types 17, restate lib 4, harness integration 23 | waves, worktrees, handoff, artifacts; clippy `-D warnings`. Restate server tests not re-run (no Docker on this machine) |
-| 9 | — | Phase 7 MCP | ✅ merged | harness lib 37, harness integration 25 (mcp 2) | stdio mock, naming, allowlist, unsafe annotations, deferred search, call timeout; clippy `-D warnings`. HTTP MCP is parsed and refused (stdio is the verified transport). Restate server tests not re-run (no Docker) |
+| 9 | [#9](https://github.com/ahmdelemam/theloop/pull/9) | Phase 7 MCP | ✅ merged | harness lib 37, harness integration 25 (mcp 2) | stdio mock, naming, allowlist, unsafe annotations, deferred search, call timeout; clippy `-D warnings`. HTTP MCP is parsed and refused (stdio is the verified transport). Restate server tests not re-run (no Docker) |
 | 10 | — | Phase 8 production | ⏳ | — | — |
 | 11 | — | Phase 9 HITL | ⏳ | — | — |
 | 12 | — | Phase 10 GitOps+k3d | ⏳ | — | — |
