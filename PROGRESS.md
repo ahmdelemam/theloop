@@ -21,7 +21,7 @@ Phase PRs each carry a "Parent verification" section documenting what was re-che
 | 11 | [#11](https://github.com/ahmdelemam/theloop/pull/11) | Phase 9 HITL | ✅ merged | harness lib 48, restate lib 6, types 17, cli 2, harness integration 25 | awakeable approval path, shared approve (no state write), 24h timeout, rejection observation, session allow list, request_approval, cancel query parser; clippy `-D warnings`. Awakeable/timeout/cancel integration tests not run (no Docker/Restate). Worker approvals stay auto-approve |
 | 12 | [#12](https://github.com/ahmdelemam/theloop/pull/12) | Phase 10 GitOps+k3d | ✅ merged | kustomize + kubeconform, 11 valid / 2 skipped CRDs per overlay | local/staging/production overlays, Flux Kustomizations, k3d script, SOPS and ExternalSecret docs. k3d, Flux bootstrap, and image builds not run (no Docker) |
 | 13 | [#13](https://github.com/ahmdelemam/theloop/pull/13) | Phase 11 memory | ✅ merged | memory lib 9, harness lib 48, harness integration 25 | file store roundtrip, tenant isolation, fact upsert, idempotent episodes, recall cap, untrusted index, secret redaction; clippy `-D warnings`. Postgres, embeddings, and LLM consolidation not run |
-| 14 | — | Phase 12 evals | ⏳ | — | — |
+| 14 | [#14](https://github.com/ahmdelemam/theloop/pull/14) | Phase 12 evals | ✅ merged | llm cassette 2, cli eval 3 | replay identity, miss diff, grader exit code, regression threshold, smoke JSONL report; clippy `-D warnings`. Live model suite and Restate session runs not executed |
 
 ## Parent-verification findings (fixed before merge)
 
@@ -72,7 +72,7 @@ A new session continues from here. Do this in order:
 1. **Load the workflow skill**: `skill_view(name='plan-to-stacked-prs')` — it encodes the
    whole procedure (one PR per phase, parent verification gate, delegation
    brief shape, pitfalls). Follow it.
-2. **Read this file + the phase doc** for the next phase in `plans/phase-12-evals.md`.
+2. **Read this file.** The phase docs in `plans/` through phase 12 are merged.
 3. **Environment**: repo at `~/Code/theloop`, Rust 1.99.1 via
    `export PATH="$HOME/.cargo/bin:$PATH"`, Restate 1.6 via
    `docker compose up -d` (ingress :8080, admin :9070),
@@ -102,7 +102,7 @@ A new session continues from here. Do this in order:
    mid-phase — the work is usually recoverable from the working tree, as in
    Phase 5); bash backticks in `git commit -m` get command-substituted — write
    messages to a file and `commit -F`.
-7. **Remaining phases**: 12 evals.
+7. **Remaining phases**: none. Phases 0–12 are merged. v2 items (HTTP API, A2A, Postgres memory, live evals) are outside these phase docs.
    Phase docs list exact deliverables + tests; each is its own PR.
 8. **Update this file at the end of every phase** (row status, test count,
    verification column) and commit it with or right after the phase PR.
@@ -157,3 +157,8 @@ A new session continues from here. Do this in order:
   extraction does not append a second episode. Untrusted facts stay out
   of `MEMORY.md`. Postgres, sqlite, Mem0, and Zep are refused at startup.
   No embedding index and no LLM consolidation.
+- Phase 12 merged. Cassettes replay a turn from the sha256 of the
+  canonical request and name the first differing line on a miss.
+  `the-loop eval run` grades a command suite and writes JSONL plus a
+  markdown report with pass@1 and a regression note. The smoke suite
+  does not call a model. No live suite and no Restate eval run.
