@@ -1,6 +1,5 @@
-# Restate 1.6 line. Chart and image are pinned to 1.6.2 (the 1.6 patch
-# that publishes image.tag). Compose keeps the floating 1.6 tag for local
-# docker-only dev. The chart source lives in flux-system (source.yaml).
+# Restate 1.6.2. Compose uses the same patch. The chart source lives in
+# flux-system (source.yaml).
 apiVersion: helm.toolkit.fluxcd.io/v2
 kind: HelmRelease
 metadata:

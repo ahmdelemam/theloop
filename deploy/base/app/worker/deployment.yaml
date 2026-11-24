@@ -24,6 +24,11 @@ spec:
           image: ghcr.io/ahmdelemam/the-loop-worker:latest
           imagePullPolicy: IfNotPresent
           args: ["serve", "--addr", "0.0.0.0:9080", "--health-addr", "0.0.0.0:9090"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
           ports:
             - name: worker
               containerPort: 9080
@@ -32,6 +37,8 @@ spec:
           env:
             - name: THE_LOOP_CONFIG_DIR
               value: /etc/the-loop/config
+            - name: HOME
+              value: /tmp
             - name: COMMANDCODE_API_KEY
               valueFrom:
                 secretKeyRef:
@@ -58,6 +65,10 @@ spec:
               mountPath: /etc/the-loop/config
             - name: prompts
               mountPath: /etc/the-loop/config/prompts
+            - name: artifacts
+              mountPath: /etc/the-loop/artifacts
+            - name: tmp
+              mountPath: /tmp
           resources:
             requests:
               cpu: 100m
@@ -72,3 +83,7 @@ spec:
         - name: prompts
           configMap:
             name: the-loop-prompts
+        - name: artifacts
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
