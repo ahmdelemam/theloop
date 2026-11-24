@@ -381,10 +381,13 @@ impl ToolRegistry {
                 );
             }
             Decision::Ask(prompt)
-                if rt.session_allows(&call.name)
-                    || st
-                        .as_ref()
-                        .is_some_and(|s| s.session_allow.contains(&call.name)) =>
+                if {
+                    let scope = crate::permissions::approval_scope(&call.name, &call.input);
+                    rt.session_allows(&scope)
+                        || st
+                            .as_ref()
+                            .is_some_and(|s| s.session_allow.contains(&scope))
+                } =>
             {
                 let _ = prompt;
             }
@@ -410,9 +413,10 @@ impl ToolRegistry {
                         // Remembering `request_approval` would skip every later
                         // explicit ask. Remember only the concrete tool.
                         if rt.take_remember() && call.name != "request_approval" {
-                            rt.remember_allow(&call.name);
+                            let scope = crate::permissions::approval_scope(&call.name, &call.input);
+                            rt.remember_allow(&scope);
                             if let Some(state) = st.as_mut() {
-                                state.session_allow.insert(call.name.clone());
+                                state.session_allow.insert(scope);
                             }
                         }
                     }
