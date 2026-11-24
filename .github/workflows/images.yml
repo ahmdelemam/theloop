@@ -28,6 +28,4 @@ jobs:
           context: .
           file: Dockerfile
           push: true
-          tags: |
-            ghcr.io/ahmdelemam/the-loop-worker:latest
-            ghcr.io/ahmdelemam/the-loop-worker:${{ github.sha }}
+          tags: ghcr.io/ahmdelemam/the-loop-worker:${{ github.sha }}

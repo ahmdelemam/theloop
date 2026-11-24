@@ -22,7 +22,7 @@ spec:
       containers:
         - name: worker
           image: ghcr.io/ahmdelemam/the-loop-worker:latest
-          imagePullPolicy: IfNotPresent
+          imagePullPolicy: Always
           args: ["serve", "--addr", "0.0.0.0:9080", "--health-addr", "0.0.0.0:9090"]
           ports:
             - name: worker
