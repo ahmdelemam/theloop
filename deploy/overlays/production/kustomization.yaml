@@ -5,9 +5,10 @@ resources:
   - ../../base/sandbox-rbac
 images:
   - name: ghcr.io/ahmdelemam/the-loop-worker
-    newTag: latest
+    newTag: e4440a87d9d4109d71034e70d12602f2d0ccb76e
 patches:
   - path: worker-replicas.yaml
+  - path: pull-if-present.yaml
   - path: restate-resources.yaml
     target:
       kind: HelmRelease

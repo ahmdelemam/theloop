@@ -2,7 +2,7 @@
 backend: docker             # docker | local_fs
 
 docker:
-  image: ghcr.io/ahmdelemam/the-loop-sandbox:latest
+  image: ghcr.io/ahmdelemam/the-loop-sandbox:dev
   network: isolated         # no egress by default (spec §13)
 
 local_fs:
