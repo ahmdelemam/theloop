@@ -618,6 +618,7 @@ mod tests {
         assert!(!approval_scope("shell", &first).eq("shell"));
     }
 
+    #[test]
     fn rejection_is_observation() {
         let reason = "rejected by ada: run tests first";
         let result = crate::tools::ToolResult::error("call-1", reason);
