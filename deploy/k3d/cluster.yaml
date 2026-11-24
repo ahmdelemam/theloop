@@ -30,3 +30,7 @@ options:
       - arg: --disable=traefik
         nodeFilters:
           - server:*
+      # NetworkPolicy is enforced by the k3s controller, not by flannel.
+      - arg: --disable-network-policy=false
+        nodeFilters:
+          - server:*
