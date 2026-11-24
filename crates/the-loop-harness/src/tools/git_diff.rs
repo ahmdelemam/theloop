@@ -1,11 +1,7 @@
 //! `git_diff(path?)` — read-only sandbox `git diff` (phase-05 plan §Judge):
 //! the Judge inspects WHAT CHANGED, never just the worker's summary.
 //!
-//! Requirement: `git` must exist where the command runs — inside the sandbox
-//! image for the `docker` backend, on the host for `local_fs` (documented in
-//! the phase-05 PR notes). A missing `git`/non-repo workspace surfaces as a
-//! normal result (stderr + exit code) or an infra error the loop shows to
-//! the model; it never fails silently.
+//! `git` runs inside the sandbox image. `local_fs` does not run host `git`.
 
 use std::time::Duration;
 
@@ -81,26 +77,9 @@ impl Tool for GitDiffTool {
                     .await
             }
             _ => {
-                // local_fs: run host `git` against the workspace directory.
-                let mut cmd = vec![
-                    "git".to_string(),
-                    "-C".to_string(),
-                    ctx.sandbox.workspace.clone(),
-                ];
-                cmd.push("diff".to_string());
-                if stat {
-                    cmd.push("--stat".to_string());
-                }
-                cmd.push("--".to_string());
-                if let Some(p) = &path {
-                    cmd.push(p.clone());
-                }
-                ctx.sandbox_backend
-                    .exec(
-                        &ctx.sandbox,
-                        ExecSpec::new(cmd).with_timeout(Duration::from_secs(115)),
-                    )
-                    .await
+                return Err(ToolError::Infra(
+                    "git_diff does not run on the host filesystem".into(),
+                ));
             }
         }
         .map_err(|e| match e {
@@ -164,13 +143,6 @@ mod tests {
         }
     }
 
-    fn run_git(args: &[&str]) -> std::process::Output {
-        std::process::Command::new("git")
-            .args(args)
-            .output()
-            .expect("git available on the host for these tests")
-    }
-
     #[test]
     fn spec_is_read_only_with_judge_friendly_schema() {
         let tool = GitDiffTool::new();
@@ -181,34 +153,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn shows_uncommitted_changes_in_workspace() {
+    async fn local_fs_does_not_run_host_git() {
         let tmp = tempfile::tempdir().unwrap();
         let repo = tmp.path().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
-        run_git(&["init", "-q", repo.to_str().unwrap()]);
-        run_git(&["-C", repo.to_str().unwrap(), "config", "user.email", "t@t"]);
-        run_git(&["-C", repo.to_str().unwrap(), "config", "user.name", "t"]);
-        std::fs::write(repo.join("a.txt"), "before\n").unwrap();
-        run_git(&["-C", repo.to_str().unwrap(), "add", "a.txt"]);
-        run_git(&["-C", repo.to_str().unwrap(), "commit", "-qm", "init"]);
-        std::fs::write(repo.join("a.txt"), "after\n").unwrap();
-
         let ctx = tool_ctx(&repo, "gittest");
-        let tool = GitDiffTool::new();
-        let out = tool.execute(&ctx, serde_json::json!({})).await.unwrap();
-        assert!(
-            out.text.contains("+after"),
-            "diff must show the change: {}",
-            out.text
-        );
-        assert!(out.text.contains("-before"), "{}", out.text);
-
-        // Scoped to a path with no changes → "(no changes)".
-        let out = tool
-            .execute(&ctx, serde_json::json!({"path": "missing.rs"}))
+        let err = GitDiffTool::new()
+            .execute(&ctx, serde_json::json!({}))
             .await
-            .unwrap();
-        assert!(out.text.contains("(no changes)"), "{}", out.text);
+            .unwrap_err();
+        let text = err.to_string();
+        assert!(
+            text.contains("host filesystem"),
+            "local_fs must not run host git: {text}"
+        );
     }
 
     #[tokio::test]
@@ -217,17 +175,13 @@ mod tests {
         let ws = tmp.path().join("ws");
         std::fs::create_dir_all(&ws).unwrap();
         let ctx = tool_ctx(&ws, "gittest-norepo");
-        let out = GitDiffTool::new()
+        let err = GitDiffTool::new()
             .execute(&ctx, serde_json::json!({}))
             .await
-            .unwrap();
-        // git exits 128/129 on a non-repository; the tool reports it as text.
+            .unwrap_err();
         assert!(
-            out.text.contains("exit code: 128")
-                || out.text.contains("exit code: 129")
-                || out.text.to_lowercase().contains("not a git repository"),
-            "non-repo must be a normal, visible result: {}",
-            out.text
+            err.to_string().contains("host filesystem"),
+            "local_fs must not run host git: {err}"
         );
     }
 }
