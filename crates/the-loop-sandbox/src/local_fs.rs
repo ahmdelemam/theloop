@@ -1,16 +1,12 @@
-//! `LocalFsSandboxBackend`: dev/test fallback running directly on the host
-//! filesystem under a workspace root (phase-02 plan).
+//! `LocalFsSandboxBackend`: dev/test fallback for file tools on the host
+//! filesystem under a workspace root.
 //!
-//! Path-traversal (`..` above the root) and symlink-escape checks apply to
-//! every `read_file`/`write_file`/`exec` workdir. What a *command inside*
-//! `exec` does is not constrained (the Docker container is the real security
-//! boundary, spec §13) — this backend exists for tests and CI without Docker.
+//! Path-traversal and symlink-escape checks apply to `read_file` and
+//! `write_file`. `exec` is refused: this process is not a session sandbox.
 
 use std::path::{Component, Path, PathBuf};
-use std::time::Duration;
 
 use async_trait::async_trait;
-use tokio::process::Command;
 
 use crate::backend::{
     ExecResult, ExecSpec, SandboxBackend, SandboxCreateOptions, SandboxError, SandboxHandle,
@@ -94,18 +90,6 @@ impl LocalFsSandboxBackend {
     }
 }
 
-async fn exec_timeout(mut cmd: Command, timeout: Duration) -> Result<ExecResult, SandboxError> {
-    match tokio::time::timeout(timeout, cmd.kill_on_drop(true).output()).await {
-        Err(_) => Err(SandboxError::Timeout(format!("{}", timeout.as_secs()))),
-        Ok(Err(e)) => Err(SandboxError::Io(e)),
-        Ok(Ok(out)) => Ok(ExecResult {
-            exit_code: out.status.code().unwrap_or(-1),
-            stdout: out.stdout,
-            stderr: out.stderr,
-        }),
-    }
-}
-
 #[async_trait]
 impl SandboxBackend for LocalFsSandboxBackend {
     fn id(&self) -> &str {
@@ -133,24 +117,12 @@ impl SandboxBackend for LocalFsSandboxBackend {
 
     async fn exec(
         &self,
-        handle: &SandboxHandle,
-        spec: ExecSpec,
+        _handle: &SandboxHandle,
+        _spec: ExecSpec,
     ) -> Result<ExecResult, SandboxError> {
-        let root = PathBuf::from(&handle.workspace);
-        let cwd = match &spec.workdir {
-            Some(w) => resolve_inside(&root, w)?,
-            None => root.clone(),
-        };
-        let (program, args) = match spec.cmd.split_first() {
-            Some((p, rest)) => (p.clone(), rest.to_vec()),
-            None => return Err(SandboxError::Other("empty command".into())),
-        };
-        let mut cmd = Command::new(program);
-        cmd.args(args)
-            .current_dir(&cwd)
-            .envs(spec.env.iter())
-            .kill_on_drop(true);
-        exec_timeout(cmd, spec.timeout).await
+        Err(SandboxError::Config(
+            "local_fs cannot execute commands; the process is not isolated".into(),
+        ))
     }
 
     async fn read_file(&self, handle: &SandboxHandle, path: &str) -> Result<Vec<u8>, SandboxError> {
@@ -189,6 +161,7 @@ impl SandboxBackend for LocalFsSandboxBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[tokio::test]
     async fn local_fs_blocks_traversal() {
@@ -253,7 +226,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn local_fs_exec_runs_in_workspace() {
+    async fn local_fs_exec_is_refused() {
         let tmp = tempfile::tempdir().unwrap();
         let backend = LocalFsSandboxBackend::new(tmp.path().join("artifacts"));
         let handle = backend
@@ -267,50 +240,55 @@ mod tests {
             )
             .await
             .unwrap();
-        backend
-            .write_file(&handle, "data.txt", b"42")
-            .await
-            .unwrap();
-
-        let res = backend
+        let err = backend
             .exec(
                 &handle,
                 ExecSpec::shell("cat data.txt").with_timeout(Duration::from_secs(10)),
             )
             .await
-            .unwrap();
-        assert_eq!(res.exit_code, 0);
-        assert_eq!(String::from_utf8_lossy(&res.stdout), "42");
-
-        let res = backend
-            .exec(
-                &handle,
-                ExecSpec::shell("exit 3").with_timeout(Duration::from_secs(10)),
-            )
-            .await
-            .unwrap();
-        assert_eq!(res.exit_code, 3);
-
-        // Exec timeout is enforced.
-        let res = backend
-            .exec(
-                &handle,
-                ExecSpec::shell("sleep 30").with_timeout(Duration::from_millis(300)),
-            )
-            .await
             .unwrap_err();
-        assert!(matches!(res, SandboxError::Timeout(_)));
+        assert!(matches!(err, SandboxError::Config(_)), "{err:?}");
+    }
 
-        // workdir traversal is rejected.
-        let res = backend
-            .exec(
-                &handle,
-                ExecSpec::shell("true")
-                    .with_workdir("../../")
-                    .with_timeout(Duration::from_secs(5)),
-            )
-            .await
-            .unwrap_err();
-        assert!(matches!(res, SandboxError::Traversal(_)));
+    fn visit(path: &std::path::Path, offenders: &mut Vec<String>) {
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            return;
+        };
+        if meta.is_dir() {
+            let Ok(entries) = std::fs::read_dir(path) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                visit(&entry.path(), offenders);
+            }
+            return;
+        }
+        if !meta.is_file() {
+            return;
+        }
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return;
+        };
+        for line in text.lines() {
+            let code = line.split('#').next().unwrap_or("");
+            let selects = code.contains("backend: local_fs")
+                || (code.contains("THE_LOOP_SANDBOX_BACKEND") && code.contains("local_fs"));
+            if selects {
+                offenders.push(path.display().to_string());
+            }
+        }
+    }
+
+    #[test]
+    fn deploy_config_does_not_select_local_fs() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut offenders = Vec::new();
+        for dir in ["deploy", "config"] {
+            visit(&root.join(dir), &mut offenders);
+        }
+        assert!(
+            offenders.is_empty(),
+            "local_fs must not be selected in deployment config: {offenders:?}"
+        );
     }
 }
