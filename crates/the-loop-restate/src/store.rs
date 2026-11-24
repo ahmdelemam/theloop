@@ -241,6 +241,24 @@ mod tests {
     }
 
     #[test]
+    fn checkpoint_persists_the_task_budget() {
+        let kv = MockKv::new();
+        let mut st = demo_state("sess-budget", 1);
+        st.budget = Some(the_loop_types::TaskBudget {
+            max_total_tokens: Some(5_000),
+            max_cost_usd: Some(0.5),
+            ..Default::default()
+        });
+        let mut watermark = 0usize;
+        let mut ring = EventRing::default();
+        checkpoint_state(&kv, &st, &mut watermark, vec![], &mut ring, None, 0.0);
+
+        let (loaded, header) = load_sync(&kv, "sess-budget");
+        assert_eq!(header.budget, st.budget);
+        assert_eq!(loaded.budget, st.budget);
+    }
+
+    #[test]
     fn per_turn_keys_never_rewritten_and_grow_linearly() {
         // Simulate 40 turns of checkpoints; assert one write per msg key,
         // constant per-turn payload size, and bounded header size — the

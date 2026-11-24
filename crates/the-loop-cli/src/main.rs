@@ -285,6 +285,7 @@ async fn run(command: Command) -> anyhow::Result<()> {
                         "orchestrated" => Some(the_loop_types::SessionMode::Orchestrated),
                         _ => None,
                     },
+                    budget: None,
                 })
                 .send()
                 .await?;

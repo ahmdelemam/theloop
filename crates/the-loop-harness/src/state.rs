@@ -220,6 +220,9 @@ pub struct LoopState {
     pub artifact_refs: Vec<the_loop_types::ArtifactRef>,
     /// Tool names approved for the rest of the session ("always allow").
     pub session_allow: BTreeSet<String>,
+    /// Cumulative task budget adopted from the first submit; persisted in the
+    /// header so segments and follow-ups honour the same ceiling.
+    pub budget: Option<the_loop_types::TaskBudget>,
 }
 
 impl LoopState {
@@ -255,6 +258,7 @@ impl LoopState {
             compaction_count: 0,
             artifact_refs: Vec::new(),
             session_allow: BTreeSet::new(),
+            budget: None,
         }
     }
 
@@ -316,6 +320,7 @@ impl LoopState {
             event_seq: 0,
             agent_id: Some(self.agent_id.clone()),
             model_alias: self.model_alias.clone(),
+            budget: self.budget,
         }
     }
 
@@ -333,6 +338,7 @@ impl LoopState {
         self.final_answer = h.final_answer.clone();
         self.error = h.error.clone();
         self.model_alias = h.model_alias.clone();
+        self.budget = h.budget;
         if let Some(t) = h.started_at {
             self.started_at = t;
         }
