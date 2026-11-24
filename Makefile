@@ -13,6 +13,7 @@ fmt:
 	cargo fmt --all -- --check
 
 compose-up:
+	bash deploy/scripts/restate-identity.sh
 	docker compose up -d --wait
 
 compose-down:

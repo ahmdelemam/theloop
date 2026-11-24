@@ -100,6 +100,24 @@ enum RuleJudge {
     Blind,
 }
 
+fn parent_allows_shell(parent: &PermissionPolicySnapshot) -> bool {
+    if parent.mode == "bypass" {
+        return true;
+    }
+    parent.allow.iter().any(|raw| {
+        let (tool, arg) = match raw.split_once('(') {
+            Some((tool, rest)) => {
+                let Some(pattern) = rest.strip_suffix(')') else {
+                    return false;
+                };
+                (tool, Some(pattern))
+            }
+            None => (raw.as_str(), None),
+        };
+        (tool == "shell" || tool == "*") && matches!(arg, None | Some("*"))
+    })
+}
+
 /// Canonical argument string for pattern matching, per tool family.
 /// Shell rules see a simple argv. Commands with shell operators are hidden
 /// so a prefix glob cannot allow `git status; rm`.
@@ -246,6 +264,9 @@ impl PermissionPolicy {
     /// widen). The mode is the more restrictive of the two.
     pub fn intersect(&self, parent: &PermissionPolicySnapshot) -> Self {
         let mut out = self.clone();
+        if !parent_allows_shell(parent) {
+            out.allow.retain(|rule| !rule.tool.is_match("shell"));
+        }
         for rule in &parent.deny {
             if let Ok(r) = Rule::parse(rule) {
                 out.deny.push(r);
@@ -285,6 +306,10 @@ impl PermissionPolicy {
                 "read-only mode: `{}` is not a read-only tool",
                 call.name
             ));
+        }
+        // Spawning a child can grant tools the parent was not allowed to run.
+        if call.name == "spawn_subagent" && self.mode != PermissionMode::Bypass {
+            return Decision::Ask("`spawn_subagent` requires approval".into());
         }
         // 3. Ask rules.
         for rule in &self.ask {
@@ -526,6 +551,42 @@ mod tests {
             child.decide(&spec("shell", false), &curl),
             Decision::Ask(_)
         ));
+
+        // A child allowlist must not grant shell when the parent was not
+        // allowed shell. The command stays an ask.
+        let child_shell = PermissionPolicy::default().allow_rule("shell(*)").unwrap();
+        let plain_parent = PermissionPolicySnapshot {
+            mode: "default".into(),
+            deny: vec![],
+            ask: vec![],
+            allow: vec![],
+        };
+        let child = child_shell.intersect(&plain_parent);
+        let ls = ToolUse {
+            id: "t".into(),
+            name: "shell".into(),
+            input: serde_json::json!({"command": "ls"}),
+        };
+        assert!(matches!(
+            child.decide(&spec("shell", false), &ls),
+            Decision::Ask(_)
+        ));
+    }
+
+    #[test]
+    fn spawn_subagent_requires_approval() {
+        let policy = PermissionPolicy::default();
+        let call = ToolUse {
+            id: "t".into(),
+            name: "spawn_subagent".into(),
+            input: serde_json::json!({"agent_type": "implement", "prompt": "edit"}),
+        };
+        let mut spec = spec("spawn_subagent", false);
+        spec.annotations.destructive = false;
+        spec.annotations.open_world = false;
+        assert!(matches!(policy.decide(&spec, &call), Decision::Ask(_)));
+        let bypass = PermissionPolicy::new(PermissionMode::Bypass);
+        assert_eq!(bypass.decide(&spec, &call), Decision::Allow);
     }
 
     #[test]

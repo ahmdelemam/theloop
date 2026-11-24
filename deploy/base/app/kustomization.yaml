@@ -6,3 +6,4 @@ resources:
   - restate/helmrelease.yaml
   - restate/register-job.yaml
   - worker
+  - networkpolicy.yaml

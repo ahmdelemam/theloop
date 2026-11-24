@@ -1,5 +1,5 @@
-# Host Docker socket so the local worker can start session sandboxes.
-# Production does not apply this patch.
+# Local overlay only. This socket is the host Docker daemon: a compromised
+# worker can control the host. Do not copy this patch into another overlay.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
