@@ -548,20 +548,52 @@ impl Drop for SessionSlot {
     }
 }
 
+/// Public key Restate uses when it signs requests to this worker.
+/// `RESTATE_IDENTITY_PUBLIC_KEY`, or the file written by
+/// `deploy/scripts/restate-identity.sh`.
+pub fn restate_identity_public_key() -> Result<String, String> {
+    if let Ok(raw) = std::env::var("RESTATE_IDENTITY_PUBLIC_KEY") {
+        if !raw.trim().is_empty() {
+            return parse_identity_public_key(&raw);
+        }
+    }
+    let path = std::env::var("RESTATE_IDENTITY_PUBLIC_KEY_FILE")
+        .unwrap_or_else(|_| "artifacts/restate-identity/public-key".to_string());
+    let raw = std::fs::read_to_string(&path)
+        .map_err(|_| format!("Restate request identity public key is required ({path})"))?;
+    parse_identity_public_key(&raw)
+}
+
+pub fn parse_identity_public_key(raw: &str) -> Result<String, String> {
+    let key = raw.trim();
+    if key.is_empty() {
+        return Err("Restate identity public key is empty".into());
+    }
+    Endpoint::builder()
+        .identity_key(key)
+        .map_err(|err| err.to_string())?;
+    Ok(key.to_string())
+}
+
+fn endpoint(app: Arc<AppState>) -> Result<Endpoint, String> {
+    let key = restate_identity_public_key()?;
+    Ok(Endpoint::builder()
+        .identity_key(&key)
+        .map_err(|err| err.to_string())?
+        .bind(Session(app.clone()))
+        .bind(crate::worker::Worker(app.clone()))
+        .bind(crate::planner::Planner(app.clone()))
+        .bind(crate::judge::Judge(app))
+        .build())
+}
+
 /// Bootstrap an HTTP server for the Session object AND the Worker/Planner/
 /// Judge services on `addr` (CLI `serve`). One endpoint, one deployment —
-/// Restate discovers every service from it.
-pub async fn serve(app: Arc<AppState>, addr: SocketAddr) {
-    HttpServer::new(
-        Endpoint::builder()
-            .bind(Session(app.clone()))
-            .bind(crate::worker::Worker(app.clone()))
-            .bind(crate::planner::Planner(app.clone()))
-            .bind(crate::judge::Judge(app))
-            .build(),
-    )
-    .listen_and_serve(addr)
-    .await;
+/// Restate discovers every service from it. Unsigned requests are rejected.
+pub async fn serve(app: Arc<AppState>, addr: SocketAddr) -> Result<(), String> {
+    let endpoint = endpoint(app)?;
+    HttpServer::new(endpoint).listen_and_serve(addr).await;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -581,5 +613,15 @@ mod tests {
         };
         assert_eq!(approve_target(Some(&pending), None).unwrap(), "aw-1");
         assert!(approve_target(Some(&pending), Some("other")).is_err());
+    }
+
+    #[test]
+    fn identity_public_key_must_parse() {
+        assert!(parse_identity_public_key("").is_err());
+        assert!(parse_identity_public_key("not-a-key").is_err());
+        assert!(
+            parse_identity_public_key("publickeyv1_ChjENKeMvCtRnqG2mrBK1HmPKufgFUc98K8B3ononQvp")
+                .is_ok()
+        );
     }
 }

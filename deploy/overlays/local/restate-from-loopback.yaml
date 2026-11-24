@@ -1,0 +1,17 @@
+# Local CLI reaches Restate through the loopback port map. Production does
+# not include this policy.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: restate-from-loopback
+  namespace: the-loop
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: restate
+  policyTypes:
+    - Ingress
+  ingress:
+    - ports:
+        - port: 8080
+        - port: 9070
