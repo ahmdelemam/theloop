@@ -365,15 +365,12 @@ impl DockerSandboxBackend {
         })
     }
 
-    /// Resolve a workspace-relative path to an absolute path inside the container.
-    fn inside(&self, workdir: Option<&str>) -> Option<String> {
-        workdir.map(|w| {
-            if w.starts_with('/') {
-                w.to_string()
-            } else {
-                format!("/workspace/{w}")
-            }
-        })
+    /// Resolve a path to an absolute path inside `/workspace`.
+    fn inside(&self, workdir: Option<&str>) -> Result<Option<String>, SandboxError> {
+        match workdir {
+            None => Ok(None),
+            Some(w) => Ok(Some(crate::path_confine::confine_lexical("/workspace", w)?)),
+        }
     }
 }
 
@@ -407,7 +404,7 @@ impl SandboxBackend for DockerSandboxBackend {
             self.exec_inner(
                 &handle.name,
                 spec.cmd,
-                self.inside(spec.workdir.as_deref()),
+                self.inside(spec.workdir.as_deref())?,
                 env,
                 None,
             ),
@@ -417,12 +414,9 @@ impl SandboxBackend for DockerSandboxBackend {
     }
 
     async fn read_file(&self, handle: &SandboxHandle, path: &str) -> Result<Vec<u8>, SandboxError> {
-        if path.contains('\0') {
-            return Err(SandboxError::Traversal("path contains a NUL byte".into()));
-        }
         let abs = self
-            .inside(Some(path))
-            .ok_or_else(|| SandboxError::Traversal("empty path".into()))?;
+            .inside(Some(path))?
+            .ok_or_else(|| SandboxError::Traversal("path escapes sandbox".into()))?;
         let mut stream = self.docker.download_from_container::<String>(
             &handle.name,
             Some(DownloadFromContainerOptions { path: abs.clone() }),
@@ -467,10 +461,10 @@ impl SandboxBackend for DockerSandboxBackend {
         path: &str,
         content: &[u8],
     ) -> Result<(), SandboxError> {
-        if path.contains('\0') {
-            return Err(SandboxError::Traversal("path contains a NUL byte".into()));
-        }
-        let rel = path.strip_prefix('/').unwrap_or(path);
+        let abs = crate::path_confine::confine_lexical("/workspace", path)?;
+        let rel = abs
+            .strip_prefix("/workspace/")
+            .ok_or_else(|| SandboxError::Traversal("path escapes sandbox".into()))?;
         let mut tar_bytes: Vec<u8> = Vec::new();
         {
             let mut builder = tar::Builder::new(&mut tar_bytes);
