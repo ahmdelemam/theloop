@@ -27,6 +27,6 @@ pub use error::harness_to_handler;
 pub use judge::Judge;
 pub use planner::Planner;
 pub use runtime::RestateRuntime;
-pub use session::{Session, SessionImpl, serve};
+pub use session::{Session, SessionImpl, restate_identity_public_key, serve};
 pub use store::{StateKv, checkpoint_state, load_state};
 pub use worker::{Worker, WorkerRuntime};
