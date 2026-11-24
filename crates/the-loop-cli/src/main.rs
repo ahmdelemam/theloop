@@ -203,9 +203,8 @@ async fn run(command: Command) -> anyhow::Result<()> {
             let health = serve_health(health_addr, mcp_servers).await?;
             tracing::info!("health listening on {health}");
             let addr: std::net::SocketAddr = addr.parse()?;
-            let mut serve = tokio::spawn(async move {
-                the_loop_restate::serve(app, addr).await;
-            });
+            the_loop_restate::restate_identity_public_key().map_err(anyhow::Error::msg)?;
+            let mut serve = tokio::spawn(async move { the_loop_restate::serve(app, addr).await });
             if register {
                 // Restate dials the deployment URI during registration to
                 // discover the service — the worker must already be
@@ -244,7 +243,7 @@ async fn run(command: Command) -> anyhow::Result<()> {
                 tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
             tokio::select! {
                 res = &mut serve => {
-                    res?;
+                    res?.map_err(anyhow::Error::msg)?;
                 }
                 _ = tokio::signal::ctrl_c() => {
                     eprintln!("shutting down");

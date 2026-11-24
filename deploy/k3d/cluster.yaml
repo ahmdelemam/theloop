@@ -7,10 +7,10 @@ metadata:
 servers: 1
 agents: 1
 ports:
-  - port: 8080:8080
+  - port: 127.0.0.1:8080:8080
     nodeFilters:
       - loadbalancer
-  - port: 9070:9070
+  - port: 127.0.0.1:9070:9070
     nodeFilters:
       - loadbalancer
 volumes:
