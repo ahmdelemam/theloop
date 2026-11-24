@@ -211,6 +211,15 @@ impl QueryLoop {
         out
     }
 
+    /// Cap this loop's limits with a task budget (`--budget`). Per-session and
+    /// NOT part of the loop cache key, so two sessions of the same agent can
+    /// carry different budgets without rebuilding the cached loop.
+    pub fn with_budget(&self, budget: &the_loop_types::TaskBudget) -> Self {
+        let mut limits = self.limits.clone();
+        limits.cap_with(budget);
+        self.with_runtime_config(self.permissions.clone(), limits)
+    }
+
     /// Session start: create the sandbox (get-or-create, spec §8), freeze the
     /// system prompt into state, run `session_start` hooks.
     pub async fn start_session<R: AgentRuntime>(

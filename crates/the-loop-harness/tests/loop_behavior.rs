@@ -11,7 +11,7 @@ use the_loop_harness::{
     AgentRuntime, ApprovalResolver, Hook, HookRegistry, InMemoryRuntime, Limits, PermissionPolicy,
     PreToolDecision, RunOutcome, SkillsIndex, ToolRegistry,
 };
-use the_loop_types::{ContentBlock, Message, ModelResponse, Role, StopReason, Usage};
+use the_loop_types::{ContentBlock, Message, ModelResponse, Role, StopReason, TaskBudget, Usage};
 
 fn limits() -> Limits {
     Limits {
@@ -533,3 +533,78 @@ trait Pipe: Sized {
     }
 }
 impl<T> Pipe for T {}
+
+/// A task budget caps a CLONE of the loop; the cached loop keeps its own
+/// limits (the Session applies the budget per run).
+#[test]
+fn task_budget_caps_a_cloned_loop() {
+    let llm = Arc::new(RecordingMockLlm::new("mock-a", vec![text_response("done")]));
+    let h = build_harness(llm, limits(), 10_000, 4096);
+    let capped = h.loop_.with_budget(&TaskBudget {
+        max_turns: Some(3),
+        max_total_tokens: Some(1_000),
+        max_cost_usd: Some(0.5),
+        max_duration_secs: Some(60),
+    });
+    assert_eq!(capped.limits.max_turns, 3);
+    assert_eq!(capped.limits.max_total_tokens, 1_000);
+    assert_eq!(capped.limits.max_cost_usd, 0.5);
+    assert_eq!(capped.limits.max_duration_secs, 60);
+    // The base loop is untouched.
+    assert_eq!(h.loop_.limits.max_turns, 50);
+    assert_eq!(
+        h.loop_.limits.max_total_tokens,
+        Limits::default().max_total_tokens
+    );
+}
+
+/// The budget stops the run as `Incomplete` (the usable wrap-up), never
+/// `Failed`, and never runs more turns than the ceiling allows.
+#[tokio::test]
+async fn task_budget_stops_the_loop_with_a_wrap_up() {
+    let llm = Arc::new(RecordingMockLlm::new(
+        "mock-a",
+        vec![
+            tool_response(
+                "t1",
+                "read_file",
+                serde_json::json!({"path": "missing.txt"}),
+            ),
+            text_response("stopped early"),
+        ],
+    ));
+    let h = build_harness(llm.clone(), limits(), 10_000, 4096);
+    let loop_ = h.loop_.with_budget(&TaskBudget {
+        max_turns: Some(1),
+        ..Default::default()
+    });
+    let mut st = session(&h, "sess-budget");
+    start(&h, &mut st).await;
+
+    let outcome = loop_.drive(&h.runtime, &mut st).await.unwrap();
+    let RunOutcome::Incomplete(wrap) = outcome else {
+        panic!("expected Incomplete, got {outcome:?}");
+    };
+    assert_eq!(wrap.trigger, the_loop_harness::StopTrigger::MaxTurns);
+    assert_eq!(wrap.summary, "stopped early");
+    assert_eq!(st.turn, 1, "exactly one turn before the ceiling");
+    assert_eq!(llm.request_count(), 2, "one turn + one wrap-up call");
+}
+
+/// Child grants are sliced from the budget-capped limits, so a subagent can
+/// never be handed more than the task allows.
+#[test]
+fn child_slice_is_capped_by_the_task_budget() {
+    let mut st = the_loop_harness::LoopState::new("sess-slice", "main", common::NOW());
+    st.budget = Some(TaskBudget {
+        max_total_tokens: Some(100),
+        ..Default::default()
+    });
+    let base = Limits::default();
+    let capped = the_loop_harness::limits_for_state(&base, &st);
+    let slice = the_loop_harness::budget_slice(&capped, &st, 0.0);
+    assert_eq!(slice.max_total_tokens, 100);
+    assert!(
+        slice.max_total_tokens < the_loop_harness::budget_slice(&base, &st, 0.0).max_total_tokens
+    );
+}
