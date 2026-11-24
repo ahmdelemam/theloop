@@ -2,7 +2,7 @@
 #   make compose-up && cargo run -p the-loop-cli -- serve
 services:
   restate:
-    image: docker.restate.dev/restatedev/restate:1.6
+    image: docker.restate.dev/restatedev/restate:1.6.2
     ports:
       - "127.0.0.1:8080:8080"
       - "127.0.0.1:9070:9070"
