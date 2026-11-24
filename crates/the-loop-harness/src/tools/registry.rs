@@ -7,12 +7,12 @@ use std::sync::Arc;
 
 use futures::future::join_all;
 use the_loop_llm::{PricePerMtok, ToolSpecWire};
-use the_loop_types::{AgentEvent, Budget, ContentBlock, Role, SubagentHandoff, SubagentStatus};
+use the_loop_types::{AgentEvent, ContentBlock, Role, SubagentHandoff, SubagentStatus};
 
 use crate::agents::{AgentConfig, SpawnToolConfig};
 use crate::error::HarnessError;
 use crate::hooks::HookRegistry;
-use crate::limits::Limits;
+use crate::limits::{Limits, budget_slice, limits_for_state};
 use crate::permissions::{Decision, PermissionPolicy};
 use crate::runtime::{AgentRuntime, ApprovalDecision, ApprovalRequest};
 use crate::state::LoopState;
@@ -590,6 +590,9 @@ impl ToolRegistry {
             st.usage.cached_input_tokens,
             st.usage.output_tokens,
         );
+        // The parent's effective limits: configured limits capped by the
+        // session's task budget (a no-op without one).
+        let limits = limits_for_state(&spawn.limits, st);
         let handoff = SubagentHandoff {
             parent_session_id: st.session_id.clone(),
             subagent_id,
@@ -598,14 +601,7 @@ impl ToolRegistry {
             context_summary: build_handoff_summary(st),
             artifacts: Vec::new(),
             depth: st.depth + 1,
-            budget_remaining: Budget {
-                turns: spawn.limits.max_turns.saturating_sub(st.turn),
-                max_total_tokens: spawn
-                    .limits
-                    .max_total_tokens
-                    .saturating_sub(st.total_tokens()),
-                max_cost_usd: (spawn.limits.max_cost_usd - cost_so_far).max(0.0),
-            },
+            budget_remaining: budget_slice(&limits, st, cost_so_far),
             parent_policy: permissions.snapshot(),
             parent_sandbox: ctx.sandbox.clone().into(),
             workspace: def.workspace,
