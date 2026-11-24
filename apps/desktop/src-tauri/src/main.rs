@@ -23,6 +23,18 @@ struct TokenStatus {
     present: bool,
 }
 
+#[cfg(test)]
+mod token_status_tests {
+    use super::TokenStatus;
+
+    #[test]
+    fn status_does_not_include_the_secret() {
+        let json = serde_json::to_value(TokenStatus { present: true }).unwrap();
+        assert_eq!(json, serde_json::json!({"present": true}));
+        assert!(json.get("token").is_none());
+    }
+}
+
 #[derive(Serialize)]
 struct FolderInfo {
     path: String,
