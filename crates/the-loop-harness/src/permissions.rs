@@ -121,9 +121,8 @@ fn argument_string(tool_name: &str, input: &serde_json::Value) -> Option<String>
 fn simple_shell_argv(command: &str) -> Option<Vec<String>> {
     let mut args = Vec::new();
     let mut cur = String::new();
-    let mut chars = command.chars().peekable();
     let mut quote: Option<char> = None;
-    while let Some(c) = chars.next() {
+    for c in command.chars() {
         match quote {
             Some(q) if c == q => quote = None,
             Some(_) => cur.push(c),
