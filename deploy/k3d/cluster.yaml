@@ -7,10 +7,10 @@ metadata:
 servers: 1
 agents: 1
 ports:
-  - port: 8080:8080
+  - port: 127.0.0.1:8080:8080
     nodeFilters:
       - loadbalancer
-  - port: 9070:9070
+  - port: 127.0.0.1:9070:9070
     nodeFilters:
       - loadbalancer
 volumes:
@@ -28,5 +28,9 @@ options:
   k3s:
     extraArgs:
       - arg: --disable=traefik
+        nodeFilters:
+          - server:*
+      # NetworkPolicy is enforced by the k3s controller, not by flannel.
+      - arg: --disable-network-policy=false
         nodeFilters:
           - server:*

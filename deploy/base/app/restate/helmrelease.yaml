@@ -32,6 +32,10 @@ spec:
       limits:
         cpu: "1"
         memory: 1Gi
+    identityPrivateKey:
+      enabled: true
+      secretName: restate-identity
+      keyName: private.pem
     env:
       - name: RESTATE_LOG_FORMAT
         value: json

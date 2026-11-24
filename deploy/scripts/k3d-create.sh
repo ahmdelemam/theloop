@@ -9,3 +9,4 @@ cd "$root"
 k3d registry create the-loop-registry.localhost --port 5111 2>/dev/null || true
 k3d cluster create --config deploy/k3d/cluster.yaml
 kubectl config use-context k3d-the-loop
+bash deploy/scripts/restate-identity.sh

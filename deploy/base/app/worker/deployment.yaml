@@ -39,6 +39,11 @@ spec:
               value: /etc/the-loop/config
             - name: HOME
               value: /tmp
+            - name: RESTATE_IDENTITY_PUBLIC_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: restate-identity
+                  key: public_key
             - name: COMMANDCODE_API_KEY
               valueFrom:
                 secretKeyRef:

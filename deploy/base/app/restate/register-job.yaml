@@ -9,6 +9,9 @@ spec:
   backoffLimit: 20
   ttlSecondsAfterFinished: 600
   template:
+    metadata:
+      labels:
+        app: restate-register
     spec:
       restartPolicy: OnFailure
       securityContext:

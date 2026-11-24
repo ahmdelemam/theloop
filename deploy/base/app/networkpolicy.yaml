@@ -1,0 +1,66 @@
+# Default-deny ingress in the app namespace. Restate admin and the worker
+# accept only the pods that must call them. Egress to the model provider stays
+# open. Flannel does not enforce these policies; the k3s network policy
+# controller does, and the cluster file keeps it enabled.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-ingress
+  namespace: the-loop
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: worker-from-restate
+  namespace: the-loop
+spec:
+  podSelector:
+    matchLabels:
+      app: the-loop-worker
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: restate
+      ports:
+        - port: 9080
+        - port: 9090
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: restate-callers
+  namespace: the-loop
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: restate
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: restate
+      ports:
+        - port: 5122
+        - port: 8080
+        - port: 9070
+    - from:
+        - podSelector:
+            matchLabels:
+              app: restate-register
+      ports:
+        - port: 9070
+    - from:
+        - podSelector:
+            matchLabels:
+              app: workload-api
+      ports:
+        - port: 8080

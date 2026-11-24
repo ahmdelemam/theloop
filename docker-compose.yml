@@ -1,16 +1,20 @@
-# Fast dev path: Restate server only; the worker runs on the host.
-#   docker compose up -d && cargo run -p the-loop-cli -- serve
+# Fast dev path: Restate on loopback; the worker runs on the host.
+#   make compose-up && cargo run -p the-loop-cli -- serve
 services:
   restate:
     image: docker.restate.dev/restatedev/restate:1.6.2
     ports:
-      - "8080:8080"   # ingress — CLI invokes handlers here
-      - "9070:9070"   # admin UI — invocations, journals, cancel
+      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:9070:9070"
+    environment:
+      - RESTATE_REQUEST_IDENTITY_PRIVATE_KEY_PEM_FILE=/identity/private.pem
+    volumes:
+      - ./artifacts/restate-identity/private.pem:/identity/private.pem:ro
     extra_hosts:
       - "host.docker.internal:host-gateway"
 
-  # Optional worker image. Default `docker compose up` stays Restate-only;
-  # `docker compose --profile worker up` builds the Dockerfile.
+  # Optional worker image. Not published on a host port. Restate reaches it
+  # on the compose network; the host CLI uses loopback above.
   worker:
     profiles: ["worker"]
     build: .
@@ -18,7 +22,7 @@ services:
       - COMMANDCODE_API_KEY
       - COMMANDCODE_API_URL
       - THE_LOOP_CONFIG_DIR=/etc/the-loop/config
+      - RESTATE_IDENTITY_PUBLIC_KEY_FILE=/identity/public-key
+    volumes:
+      - ./artifacts/restate-identity/public-key:/identity/public-key:ro
     depends_on: [restate]
-    ports:
-      - "9080:9080"
-      - "9090:9090"

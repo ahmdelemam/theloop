@@ -82,11 +82,39 @@ impl Tool for GlobSearchTool {
         // (mtime_secs, path) candidates.
         let mut found: Vec<(i64, String)> = Vec::new();
         match ctx.sandbox_backend.id() {
-            "docker" => {
-                // GNU find: mtime + relative path, newest first, capped.
+            "local_fs" => {
+                let workspace = std::path::Path::new(&ctx.sandbox.workspace);
+                let root = the_loop_sandbox::resolve_host(workspace, base)
+                    .map_err(|e| ToolError::Recoverable(e.to_string()))?;
+                if !root.is_dir() {
+                    return Err(ToolError::Recoverable(format!("{base} is not a directory")));
+                }
+                for entry in walkdir::WalkDir::new(&root)
+                    .follow_links(false)
+                    .into_iter()
+                    .filter_map(Result::ok)
+                    .filter(|e| e.file_type().is_file())
+                    .take(MAX_CANDIDATES)
+                {
+                    let rel = entry.path().strip_prefix(workspace).unwrap_or(entry.path());
+                    let rel_str = rel.to_string_lossy();
+                    if match_any(&matchers, &rel_str) {
+                        let mtime = std::fs::metadata(entry.path())
+                            .and_then(|m| m.modified())
+                            .ok()
+                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map(|d| d.as_secs() as i64)
+                            .unwrap_or(0);
+                        found.push((mtime, rel_str.to_string()));
+                    }
+                }
+            }
+            _ => {
+                let dir = the_loop_sandbox::confine_lexical("/workspace", base)
+                    .map_err(|e| ToolError::Recoverable(e.to_string()))?;
                 let cmd = format!(
                     "cd {} && find . -type f -printf '%T@ %p\\n' 2>/dev/null | sort -rn | head -n {MAX_CANDIDATES}",
-                    shell_single_quote(&format!("/workspace/{base}").replace("//", "/"))
+                    shell_single_quote(&dir)
                 );
                 let res = ctx
                     .sandbox_backend
@@ -105,32 +133,6 @@ impl Tool for GlobSearchTool {
                                 path.to_string(),
                             ));
                         }
-                    }
-                }
-            }
-            _ => {
-                let root = std::path::Path::new(&ctx.sandbox.workspace).join(base);
-                if !root.is_dir() {
-                    return Err(ToolError::Recoverable(format!("{base} is not a directory")));
-                }
-                let workspace = std::path::Path::new(&ctx.sandbox.workspace);
-                for entry in walkdir::WalkDir::new(&root)
-                    .follow_links(false)
-                    .into_iter()
-                    .filter_map(Result::ok)
-                    .filter(|e| e.file_type().is_file())
-                    .take(MAX_CANDIDATES)
-                {
-                    let rel = entry.path().strip_prefix(workspace).unwrap_or(entry.path());
-                    let rel_str = rel.to_string_lossy();
-                    if match_any(&matchers, &rel_str) {
-                        let mtime = std::fs::metadata(entry.path())
-                            .and_then(|m| m.modified())
-                            .ok()
-                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                            .map(|d| d.as_secs() as i64)
-                            .unwrap_or(0);
-                        found.push((mtime, rel_str.to_string()));
                     }
                 }
             }

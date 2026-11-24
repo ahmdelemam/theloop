@@ -72,11 +72,11 @@ impl Tool for GrepTool {
             .map_err(|e| ToolError::Recoverable(format!("invalid regex: {e}")))?;
 
         match ctx.sandbox_backend.id() {
-            "docker" => {
+            "local_fs" => self.local_grep(ctx, pattern, base, glob, output_mode).await,
+            _ => {
                 self.docker_grep(ctx, pattern, base, glob, output_mode)
                     .await
             }
-            _ => self.local_grep(ctx, pattern, base, glob, output_mode).await,
         }
     }
 }
@@ -90,7 +90,8 @@ impl GrepTool {
         glob: Option<&str>,
         output_mode: &str,
     ) -> Result<ToolOutput, ToolError> {
-        let target = format!("/workspace/{}", base.trim_start_matches('/'));
+        let target = the_loop_sandbox::confine_lexical("/workspace", base)
+            .map_err(|e| ToolError::Recoverable(e.to_string()))?;
         let include = glob
             .map(|g| format!(" --include={}", shell_single_quote(g)))
             .unwrap_or_default();
@@ -142,7 +143,8 @@ impl GrepTool {
             .transpose()?;
 
         let workspace = std::path::Path::new(&ctx.sandbox.workspace);
-        let root = workspace.join(base.trim_start_matches('/'));
+        let root = the_loop_sandbox::resolve_host(workspace, base)
+            .map_err(|e| ToolError::Recoverable(e.to_string()))?;
         let mut out_lines: Vec<String> = Vec::new();
         const MAX_LINES: usize = 2_000;
         const MAX_FILE: u64 = 1 << 20; // skip >1MB files
@@ -202,5 +204,76 @@ impl GrepTool {
             out = format!("no matches for {pattern}");
         }
         Ok(ToolOutput::new(out))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tools::spec::ToolContext;
+    use std::sync::Arc;
+    use the_loop_sandbox::{LocalFsSandboxBackend, SandboxBackend};
+
+    fn tool_ctx(workspace: &std::path::Path) -> ToolContext {
+        let backend: Arc<dyn SandboxBackend> =
+            Arc::new(LocalFsSandboxBackend::new(workspace.to_path_buf()));
+        let handle = the_loop_types::SandboxHandleWire {
+            backend: "local_fs".into(),
+            id: "s".into(),
+            name: "s".into(),
+            session_id: "s".into(),
+            agent_id: Some("main".into()),
+            workspace: workspace.display().to_string(),
+        }
+        .into();
+        ToolContext {
+            session_id: "s".into(),
+            agent_id: "main".into(),
+            sandbox: handle,
+            sandbox_backend: backend,
+            artifacts: Arc::new(crate::artifacts::FsArtifactStore::new(
+                workspace.join("artifacts"),
+            )),
+            file_reads: Default::default(),
+            todos: Default::default(),
+            skills: Arc::new(crate::tools::SkillsIndex::default()),
+        }
+    }
+
+    #[tokio::test]
+    async fn local_grep_rejects_paths_outside_the_workspace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("note.txt"), b"alpha token").unwrap();
+        std::fs::write(tmp.path().join("secret.txt"), b"alpha outside").unwrap();
+        let ctx = tool_ctx(&workspace);
+        let tool = GrepTool::new();
+
+        let inside = tool
+            .execute(&ctx, serde_json::json!({"pattern": "alpha", "path": "."}))
+            .await
+            .unwrap();
+        assert!(inside.text.contains("note.txt"), "{}", inside.text);
+        assert!(!inside.text.contains("secret.txt"), "{}", inside.text);
+
+        let escaped = tool
+            .execute(
+                &ctx,
+                serde_json::json!({"pattern": "alpha", "path": "../secret.txt"}),
+            )
+            .await;
+        assert!(escaped.is_err(), "dotdot must not be searched");
+
+        let absolute = tool
+            .execute(
+                &ctx,
+                serde_json::json!({"pattern": "alpha", "path": "/etc/passwd"}),
+            )
+            .await;
+        assert!(
+            absolute.is_err(),
+            "absolute paths outside the workspace must fail"
+        );
     }
 }
