@@ -103,6 +103,9 @@ pub enum AgentEvent {
     AssistantMessage {
         turn: u32,
         text_preview: String,
+        /// Readable thinking for this turn. Absent on older events.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thinking: Option<String>,
     },
     ToolStarted {
         id: String,
@@ -140,4 +143,24 @@ pub enum AgentEvent {
     Finished {
         status: TaskStatus,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn assistant_message_without_thinking_still_parses() {
+        let event: AgentEvent =
+            serde_json::from_str(r#"{"type":"assistantmessage","turn":2,"text_preview":"done"}"#)
+                .unwrap();
+        assert_eq!(
+            event,
+            AgentEvent::AssistantMessage {
+                turn: 2,
+                text_preview: "done".into(),
+                thinking: None,
+            }
+        );
+    }
 }

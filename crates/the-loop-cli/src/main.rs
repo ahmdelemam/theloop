@@ -565,9 +565,14 @@ async fn watch(
 fn render_event(ev: &AgentEvent) -> String {
     match ev {
         AgentEvent::TurnStarted { turn } => format!("▶ turn {turn} started"),
-        AgentEvent::AssistantMessage { turn, text_preview } => {
-            format!("🤖 turn {turn}: {text_preview}")
-        }
+        AgentEvent::AssistantMessage {
+            turn,
+            text_preview,
+            thinking,
+        } => match thinking.as_deref().filter(|text| !text.is_empty()) {
+            Some(thinking) => format!("🤖 turn {turn}: {text_preview}\n… {thinking}"),
+            None => format!("🤖 turn {turn}: {text_preview}"),
+        },
         AgentEvent::ToolStarted {
             id,
             name,

@@ -211,6 +211,31 @@ fn text_join(msg: &Message) -> String {
         .join("")
 }
 
+fn readable_reasoning(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) => {
+            let text = text.trim();
+            if text.is_empty() {
+                None
+            } else {
+                Some(text.to_string())
+            }
+        }
+        Value::Object(map) => {
+            for key in ["thinking", "text", "content", "summary"] {
+                if let Some(text) = map.get(key).and_then(|item| item.as_str()) {
+                    let text = text.trim();
+                    if !text.is_empty() {
+                        return Some(text.to_string());
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 /// Map OpenAI `finish_reason` to canonical `StopReason` (spec §2 table).
 pub fn map_finish_reason(reason: Option<&str>) -> StopReason {
     match reason {
@@ -271,11 +296,15 @@ pub fn parse_response(body: &Value, provider_id: &str) -> Result<ModelResponse, 
     }
 
     // Reasoning: chat completions can't round-trip it (spec §2) — but some
-    // gateways attach `reasoning_content`; keep it opaque when present.
-    if let Some(rc) = message.get("reasoning_content") {
+    // gateways attach `reasoning_content` or `reasoning`. Keep the payload
+    // opaque and copy readable text into `summary` for the transcript.
+    if let Some(rc) = message
+        .get("reasoning_content")
+        .or_else(|| message.get("reasoning"))
+    {
         blocks.push(ContentBlock::Reasoning {
             provider: provider_id.to_string(),
-            summary: None,
+            summary: readable_reasoning(rc),
             opaque: rc.clone(),
         });
     }
@@ -408,6 +437,24 @@ mod tests {
         assert_eq!(wire[1]["role"], "tool");
         assert_eq!(wire[1]["tool_call_id"], "call_10");
         assert_eq!(wire[1]["content"], "ERROR: err");
+    }
+
+    #[test]
+    fn reasoning_content_is_visible_thinking() {
+        let body = json!({
+            "model": "m",
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "the answer",
+                    "reasoning_content": "look at the tests first"
+                },
+                "finish_reason": "stop"
+            }]
+        });
+        let resp = parse_response(&body, "commandcode").unwrap();
+        assert_eq!(resp.message.visible_text(), "the answer");
+        assert_eq!(resp.message.thinking_text(), "look at the tests first");
     }
 
     #[test]

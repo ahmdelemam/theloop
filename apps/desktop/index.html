@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
+    <title>Loop</title>
+    <link rel="stylesheet" href="/src/styles.css" />
+  </head>
+  <body>
+    <div class="app">
+      <nav class="rail" aria-label="Activity">
+        <button id="nav-files" class="rail-btn on" type="button" title="Files" aria-label="Files" aria-pressed="true">
+          <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+            <path d="M8 6.4V5.2A1.2 1.2 0 0 1 9.2 4h8.1A1.2 1.2 0 0 1 18.5 5.2v9a1.2 1.2 0 0 1-1.2 1.2H16" />
+            <path d="M5.5 8.2h8.8A1.2 1.2 0 0 1 15.5 9.4v9.3H6.7a1.2 1.2 0 0 1-1.2-1.2V8.2Z" />
+          </svg>
+        </button>
+        <button id="nav-agent" class="rail-btn" type="button" title="Agent" aria-label="Agent" aria-pressed="false">
+          <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+            <path d="M12 5.2a6.8 6.8 0 0 1 0 13.6c-.8 0-1.6-.1-2.3-.4L6 20.2l.8-3.3A6.8 6.8 0 0 1 12 5.2Z" />
+          </svg>
+        </button>
+        <span class="rail-gap"></span>
+        <button id="nav-settings" class="rail-btn" type="button" title="Settings (Cmd+,)" aria-label="Settings" aria-expanded="false" aria-haspopup="dialog">
+          <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+            <circle cx="12" cy="12" r="3" />
+            <path d="M12 4.8v2.1M12 17.1v2.1M4.8 12h2.1M17.1 12h2.1M6.9 6.9l1.5 1.5M15.6 15.6l1.5 1.5M17.1 6.9l-1.5 1.5M8.4 15.6l-1.5 1.5" />
+          </svg>
+        </button>
+        <button id="token-btn" class="rail-btn" type="button" title="Token" aria-label="Token">
+          <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+            <circle cx="8" cy="12" r="3.1" />
+            <path d="M10.8 12H19" />
+            <path d="M16.2 12v2.4" />
+            <path d="M18.5 12v2.4" />
+          </svg>
+        </button>
+      </nav>
+
+      <aside class="sidebar" aria-label="Sidebar">
+        <header class="side-head">
+          <span id="folder-label" class="side-title">No folder</span>
+          <button id="open-folder" class="icon-btn" type="button" title="Open Folder" aria-label="Open Folder">
+            <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true">
+              <path d="M3.6 8.2V6.9A1.4 1.4 0 0 1 5 5.5h3.2l1.5 1.7H19a1.4 1.4 0 0 1 1.4 1.4v8.5A1.4 1.4 0 0 1 19 18.5H5a1.4 1.4 0 0 1-1.4-1.4V8.2Z" />
+            </svg>
+          </button>
+          <button id="new-session" class="icon-btn" type="button" title="New session" aria-label="New session">
+            <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true">
+              <path d="M12 6.5v11M6.5 12h11" />
+            </svg>
+          </button>
+        </header>
+        <div id="sessions" class="sessions" hidden></div>
+        <div id="tree" class="tree"></div>
+      </aside>
+
+      <section class="editor" aria-label="Editor">
+        <div class="tabbar">
+          <div id="tabs" class="tabs"></div>
+          <div class="tab-actions">
+            <button id="undo" type="button" class="text" hidden>Undo</button>
+            <button id="keep" type="button" class="text" hidden>Keep</button>
+          </div>
+        </div>
+        <div id="editor-path" class="breadcrumb" hidden></div>
+        <div id="editor-host" class="editor-host"></div>
+      </section>
+
+      <section class="agent" aria-label="Agent">
+        <header class="agent-head">
+          <strong id="agent-title">Agent</strong>
+          <select id="agent" class="quiet" aria-label="Agent" title="Agent"></select>
+          <button id="cancel" type="button" class="text" disabled>Cancel</button>
+        </header>
+        <div id="transcript" class="transcript">
+          <div id="approval" class="approval" hidden>
+            <div class="approval-head">
+              <strong id="approval-action">Approval</strong>
+              <span id="approval-risk"></span>
+            </div>
+            <p id="approval-details" hidden></p>
+            <textarea id="reason" rows="1" placeholder="Reason" spellcheck="false"></textarea>
+            <div class="approval-actions">
+              <label class="remember">
+                <input id="remember" type="checkbox" />
+                Remember for this session
+              </label>
+              <button id="deny" type="button" class="text">Deny</button>
+              <button id="allow" type="button" class="solid">Allow</button>
+            </div>
+          </div>
+        </div>
+        <form id="composer">
+          <textarea id="goal" rows="2" placeholder="Plan, search, build anything" spellcheck="false" autocomplete="off"></textarea>
+          <div class="composer-foot">
+            <div class="mode" role="group" aria-label="Mode">
+              <button id="mode-agent" type="button" class="on">Agent</button>
+              <button id="mode-plan" type="button">Plan</button>
+              <button id="mode-multi" type="button">Multi</button>
+            </div>
+            <button id="run-cloud" type="button" class="cloud-run on" aria-pressed="true" title="Run this goal in a sandbox on the cluster until it finishes">Cloud</button>
+            <select id="model" class="quiet" aria-label="Model" title="Model"></select>
+            <button id="send" type="submit" class="send" aria-label="Send" title="Send">
+              <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+                <path d="M8 12.6V3.8" />
+                <path d="M4.5 7.2 8 3.7l3.5 3.5" />
+              </svg>
+            </button>
+          </div>
+        </form>
+      </section>
+
+      <footer class="statusbar">
+        <span id="st-folder">No folder</span>
+        <span id="st-branch" hidden></span>
+        <span class="spacer"></span>
+        <span id="st-cloud">Cloud</span>
+        <span id="st-status">No session</span>
+        <span id="st-turn">Turn —</span>
+        <span id="st-cost">Cost —</span>
+        <span id="toast" class="toast" aria-live="polite"></span>
+      </footer>
+    </div>
+
+    <div id="modal" class="modal" hidden>
+      <form id="token-form" class="dialog">
+        <h2>Token</h2>
+        <p>Paste the bootstrap token once. It is stored in the macOS keychain. Loop talks only to https://workload-api.local.dev.</p>
+        <input id="token-input" type="password" autocomplete="off" spellcheck="false" placeholder="Bootstrap token" />
+        <p id="health" class="health" data-health></p>
+        <div class="dialog-actions">
+          <button id="clear-token" type="button" class="text">Remove</button>
+          <span class="spacer"></span>
+          <button id="close-token" type="button" class="text">Close</button>
+          <button type="submit" class="solid">Save</button>
+        </div>
+      </form>
+    </div>
+    <div id="settings" class="modal" hidden>
+      <div class="settings" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+        <aside class="settings-nav">
+          <input id="settings-search" type="search" placeholder="Search settings" aria-label="Search settings" spellcheck="false" autocomplete="off" />
+          <nav id="settings-tabs" aria-label="Settings sections"></nav>
+        </aside>
+        <div class="settings-main">
+          <header class="settings-head">
+            <h2 id="settings-title">Settings</h2>
+            <button id="settings-close" class="icon-btn" type="button" aria-label="Close settings">
+              <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true">
+                <path d="M7 7l10 10M17 7 7 17" />
+              </svg>
+            </button>
+          </header>
+          <div id="settings-body" class="settings-body"></div>
+        </div>
+      </div>
+    </div>
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>

@@ -82,6 +82,47 @@ impl Message {
         }
     }
 
+    /// Visible assistant or user text, joined across text blocks.
+    ///
+    /// A reasoning model often returns thinking plus text in one message.
+    /// [`Self::text`] stays single-block so callers that require that shape
+    /// do not change. This is the text a person should read.
+    pub fn visible_text(&self) -> String {
+        self.content
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::Text { text } if !text.is_empty() => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Readable thinking. Prefers the summary, then a string the provider
+    /// left in the opaque payload. Signatures and other opaque objects stay
+    /// out of the transcript.
+    pub fn thinking_text(&self) -> String {
+        self.content
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::Reasoning {
+                    summary, opaque, ..
+                } => {
+                    let summary = summary
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|text| !text.is_empty());
+                    if let Some(summary) = summary {
+                        return Some(summary.to_string());
+                    }
+                    opaque_thinking(opaque)
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    }
+
     /// Tool-use blocks in this message.
     pub fn tool_uses(&self) -> impl Iterator<Item = &ContentBlock> {
         self.content
@@ -141,6 +182,31 @@ pub enum ContentBlock {
         summary: Option<String>,
         opaque: serde_json::Value,
     },
+}
+
+fn opaque_thinking(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::String(text) => {
+            let text = text.trim();
+            if text.is_empty() {
+                None
+            } else {
+                Some(text.to_string())
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for key in ["thinking", "text", "content", "summary"] {
+                if let Some(text) = map.get(key).and_then(|item| item.as_str()) {
+                    let text = text.trim();
+                    if !text.is_empty() {
+                        return Some(text.to_string());
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
+    }
 }
 
 impl ContentBlock {
@@ -231,6 +297,31 @@ mod tests {
     fn message_text_single_block() {
         let m = Message::user("hello");
         assert_eq!(m.text(), Some("hello"));
+    }
+
+    #[test]
+    fn visible_text_keeps_the_answer_beside_thinking() {
+        let message = Message::assistant(vec![
+            ContentBlock::Reasoning {
+                provider: "commandcode".into(),
+                summary: Some("check the file first".into()),
+                opaque: serde_json::json!({"signature": "sig"}),
+            },
+            ContentBlock::text("the file is empty"),
+        ]);
+        assert_eq!(message.text(), None);
+        assert_eq!(message.visible_text(), "the file is empty");
+        assert_eq!(message.thinking_text(), "check the file first");
+    }
+
+    #[test]
+    fn thinking_text_reads_a_string_payload_when_summary_is_empty() {
+        let message = Message::assistant(vec![ContentBlock::Reasoning {
+            provider: "commandcode".into(),
+            summary: None,
+            opaque: serde_json::json!("step through the tests"),
+        }]);
+        assert_eq!(message.thinking_text(), "step through the tests");
     }
 
     #[test]
