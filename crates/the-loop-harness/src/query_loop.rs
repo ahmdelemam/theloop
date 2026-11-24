@@ -273,17 +273,13 @@ impl QueryLoop {
             st.usage.add(&resp.usage);
             st.last_input_tokens = resp.usage.total_input();
             st.last_call_len = st.messages.len();
-            let text_preview = resp
-                .message
-                .text()
-                .unwrap_or("")
-                .chars()
-                .take(200)
-                .collect();
+            let text_preview = preview_chars(&resp.message.visible_text(), 200);
+            let thinking = thinking_preview(&resp.message);
             st.push(resp.message.clone());
             rt.emit(AgentEvent::AssistantMessage {
                 turn: st.turn,
                 text_preview,
+                thinking,
             });
             rt.emit(AgentEvent::Usage {
                 turn: st.turn,
@@ -383,9 +379,8 @@ impl QueryLoop {
             .iter()
             .rev()
             .find(|m| m.role == the_loop_types::Role::Assistant)
-            .and_then(|m| m.text())
-            .unwrap_or("")
-            .to_string();
+            .map(|m| m.visible_text())
+            .unwrap_or_default();
         rt.emit(AgentEvent::Finished {
             status: TaskStatus::Done,
         });
@@ -456,13 +451,40 @@ impl QueryLoop {
         );
         let req = self.context.prepare_wrapup(st, &self.agent, prompt)?;
         let summary = match rt.llm("llm.wrapup", req).await {
-            Ok(resp) => resp.message.text().unwrap_or("(no summary)").to_string(),
+            Ok(resp) => {
+                let text = resp.message.visible_text();
+                if text.is_empty() {
+                    "(no summary)".to_string()
+                } else {
+                    text
+                }
+            }
             Err(e) => format!("(wrap-up call failed: {e})"),
         };
         rt.emit(AgentEvent::Finished {
             status: TaskStatus::Incomplete,
         });
         Ok(RunOutcome::Incomplete(WrapUp { summary, trigger }))
+    }
+}
+
+const THINKING_EVENT_CAP: usize = 4_000;
+
+fn preview_chars(text: &str, cap: usize) -> String {
+    text.chars().take(cap).collect()
+}
+
+fn thinking_preview(message: &Message) -> Option<String> {
+    let text = message.thinking_text();
+    let text = text.trim();
+    if text.is_empty() {
+        None
+    } else {
+        let mut clipped = preview_chars(text, THINKING_EVENT_CAP);
+        if text.chars().nth(THINKING_EVENT_CAP).is_some() {
+            clipped.push('…');
+        }
+        Some(clipped)
     }
 }
 
@@ -474,5 +496,31 @@ pub fn local_fs_launch(workspace_mount: std::path::PathBuf) -> SandboxLaunchConf
         workspace_mount,
         memory_limit_mb: None,
         cpu_quota: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use the_loop_types::ContentBlock;
+
+    #[test]
+    fn thinking_preview_keeps_readable_text_and_drops_empty() {
+        let with_thinking = Message::assistant(vec![
+            ContentBlock::Reasoning {
+                provider: "commandcode".into(),
+                summary: Some("  look at the tests  ".into()),
+                opaque: serde_json::json!({"signature": "sig"}),
+            },
+            ContentBlock::text("done"),
+        ]);
+        assert_eq!(
+            thinking_preview(&with_thinking).as_deref(),
+            Some("look at the tests")
+        );
+        assert_eq!(preview_chars(&with_thinking.visible_text(), 200), "done");
+
+        let answer_only = Message::assistant(vec![ContentBlock::text("done")]);
+        assert_eq!(thinking_preview(&answer_only), None);
     }
 }

@@ -1,0 +1,6 @@
+{
+  "identifier": "default",
+  "description": "Loop main window",
+  "windows": ["main"],
+  "permissions": ["core:default", "dialog:default"]
+}
