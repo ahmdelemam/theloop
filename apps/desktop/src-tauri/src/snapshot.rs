@@ -36,10 +36,7 @@ pub fn build_snapshot(root: &Path) -> Result<Vec<u8>, SnapshotError> {
 pub fn build_snapshot_with_limit(root: &Path, limit: u64) -> Result<Vec<u8>, SnapshotError> {
     let root = root.canonicalize()?;
     if !root.is_dir() {
-        return Err(SnapshotError::Io(io::Error::new(
-            io::ErrorKind::Other,
-            "not a directory",
-        )));
+        return Err(SnapshotError::Io(io::Error::other("not a directory")));
     }
     let mut files = Vec::new();
     collect_files(&root, &mut files)?;
@@ -291,8 +288,8 @@ mod tests {
         let mut out = header.to_vec();
         out.extend_from_slice(content);
         let pad = (512 - (content.len() % 512)) % 512;
-        out.extend(std::iter::repeat(0).take(pad));
-        out.extend(std::iter::repeat(0).take(1024));
+        out.extend(std::iter::repeat_n(0, pad));
+        out.extend(std::iter::repeat_n(0, 1024));
         out
     }
 

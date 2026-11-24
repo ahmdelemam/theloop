@@ -119,3 +119,25 @@ in-flight invocation. "Always allow" records the tool name for the rest
 of that invocation.
 **Consequences:** One pending approval per session. The audit trail is
 the journal plus the approval log line (who, action, when).
+
+## ADR-017: A task carries a cumulative budget
+**Status:** Accepted
+**Context:** Every session ran under the global `config/harness.yaml` limits.
+A caller (a person, the workload API, an eval) could not say "this task may
+spend $0.50 and 20 turns", so cheap tasks shared the expensive default and
+nothing stopped a runaway task short of the global ceiling.
+**Decision:** `UserMessage.budget` carries an optional `TaskBudget` with four
+dimensions — turns, tokens, dollars, wall-clock seconds. Each `Some` dimension
+is a CEILING: `Limits::cap_with` takes the `min`, so a budget can only shorten
+a run and never raises a limit. All four are cumulative over the session,
+matching what `Limits::check` already compares. The budget is resolved on the
+first submit and persisted in `LoopStateHeader.budget`, so every later segment
+and follow-up honours the same ceiling. Child grants are sliced from the capped
+limits (`budget_slice`), so a subagent cannot spend past the task budget.
+Exhaustion is `Incomplete` with the trigger in the wrap-up summary, never
+`Failed`.
+**Consequences:** `the-loop run --budget "tokens=150k,cost=1.5"` and the
+workload API's `budget` field set it; `status` reports it. Planner and Judge
+calls still run on their own service budgets, so a budget bounds the session
+loop and its workers, not the planner/judge LLM calls. `0` is rejected because
+it can never be honoured.

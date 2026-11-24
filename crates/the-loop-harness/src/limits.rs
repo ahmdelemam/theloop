@@ -3,6 +3,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use the_loop_llm::PricePerMtok;
+use the_loop_types::{Budget, TaskBudget};
 
 use crate::state::LoopState;
 
@@ -99,6 +100,23 @@ impl StopTrigger {
 }
 
 impl Limits {
+    /// Apply a task budget as a ceiling: every `Some` dimension lowers the
+    /// current limit and never raises it, so a caller can only shorten a run.
+    pub fn cap_with(&mut self, budget: &TaskBudget) {
+        if let Some(v) = budget.max_turns {
+            self.max_turns = self.max_turns.min(v);
+        }
+        if let Some(v) = budget.max_total_tokens {
+            self.max_total_tokens = self.max_total_tokens.min(v);
+        }
+        if let Some(v) = budget.max_cost_usd {
+            self.max_cost_usd = self.max_cost_usd.min(v);
+        }
+        if let Some(v) = budget.max_duration_secs {
+            self.max_duration_secs = self.max_duration_secs.min(v);
+        }
+    }
+
     /// Hard-ceiling check at the top of each turn (spec §4). `now` comes from
     /// `rt.now()` so replays are deterministic.
     pub fn check(
@@ -132,6 +150,26 @@ impl Limits {
     }
 }
 
+/// The limits a session actually runs under: `base` capped by the task budget
+/// carried on the state (`None` budget = `base` unchanged).
+pub fn limits_for_state(base: &Limits, st: &LoopState) -> Limits {
+    let mut limits = base.clone();
+    if let Some(budget) = st.budget.as_ref() {
+        limits.cap_with(budget);
+    }
+    limits
+}
+
+/// Split the remaining session budget into the slice a child may spend
+/// (phase-04 §budgets): turns/tokens/cost still available to the parent.
+pub fn budget_slice(limits: &Limits, st: &LoopState, cost_so_far: f64) -> Budget {
+    Budget {
+        turns: limits.max_turns.saturating_sub(st.turn),
+        max_total_tokens: limits.max_total_tokens.saturating_sub(st.total_tokens()),
+        max_cost_usd: (limits.max_cost_usd - cost_so_far).max(0.0),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -141,6 +179,101 @@ mod tests {
         st.turn = turn;
         st.usage.input_tokens = tokens;
         st
+    }
+
+    #[test]
+    fn cap_with_lowers_but_never_raises() {
+        let base = Limits::default();
+        let mut lowered = base.clone();
+        lowered.cap_with(&TaskBudget {
+            max_turns: Some(5),
+            max_total_tokens: Some(1_000),
+            max_cost_usd: Some(0.25),
+            max_duration_secs: Some(60),
+        });
+        assert_eq!(lowered.max_turns, 5);
+        assert_eq!(lowered.max_total_tokens, 1_000);
+        assert_eq!(lowered.max_cost_usd, 0.25);
+        assert_eq!(lowered.max_duration_secs, 60);
+
+        let mut generous = base.clone();
+        generous.cap_with(&TaskBudget {
+            max_turns: Some(9_999),
+            max_total_tokens: Some(9_000_000),
+            max_cost_usd: Some(99.0),
+            max_duration_secs: Some(999_999),
+        });
+        assert_eq!(generous.max_turns, base.max_turns);
+        assert_eq!(generous.max_total_tokens, base.max_total_tokens);
+        assert_eq!(generous.max_cost_usd, base.max_cost_usd);
+        assert_eq!(generous.max_duration_secs, base.max_duration_secs);
+
+        let mut untouched = base.clone();
+        untouched.cap_with(&TaskBudget::default());
+        assert_eq!(untouched.max_turns, base.max_turns);
+    }
+
+    #[test]
+    fn capped_limits_stop_the_loop() {
+        let price = PricePerMtok {
+            input: 3.0,
+            cached_input: 0.3,
+            output: 15.0,
+        };
+        let mut limits = Limits {
+            max_total_tokens: 1_000_000,
+            ..Default::default()
+        };
+        limits.cap_with(&TaskBudget {
+            max_total_tokens: Some(100),
+            ..Default::default()
+        });
+        let st = state(1, 120);
+        assert_eq!(
+            limits.check(&st, Utc::now(), &price),
+            Some(StopTrigger::MaxTotalTokens)
+        );
+    }
+
+    #[test]
+    fn limits_for_state_caps_with_the_task_budget() {
+        let base = Limits::default();
+        let mut st = LoopState::new("s", "a", Utc::now());
+        assert_eq!(
+            limits_for_state(&base, &st).max_total_tokens,
+            base.max_total_tokens
+        );
+        st.budget = Some(TaskBudget {
+            max_turns: Some(2),
+            max_total_tokens: Some(100),
+            ..Default::default()
+        });
+        let capped = limits_for_state(&base, &st);
+        assert_eq!(capped.max_turns, 2);
+        assert_eq!(capped.max_total_tokens, 100);
+        assert_eq!(capped.max_cost_usd, base.max_cost_usd);
+    }
+
+    #[test]
+    fn budget_slice_subtracts_usage_and_floors_at_zero() {
+        let mut st = LoopState::new("s", "a", Utc::now());
+        st.turn = 4;
+        st.usage.input_tokens = 100;
+        st.usage.output_tokens = 50;
+        let limits = Limits {
+            max_turns: 10,
+            max_total_tokens: 1_000,
+            max_cost_usd: 2.0,
+            ..Default::default()
+        };
+        let slice = budget_slice(&limits, &st, 0.5);
+        assert_eq!(slice.turns, 6);
+        assert_eq!(slice.max_total_tokens, 850);
+        assert!((slice.max_cost_usd - 1.5).abs() < 1e-9);
+
+        let exhausted = budget_slice(&limits, &st, 9.0);
+        assert_eq!(exhausted.max_cost_usd, 0.0);
+        assert_eq!(exhausted.turns, 6);
     }
 
     #[test]

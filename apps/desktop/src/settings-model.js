@@ -1,3 +1,5 @@
+import { defaultBudget, readBudget } from "./budget-model.js";
+
 export const ROLE_MODELS = ["main", "fast"];
 
 export const STORAGE_KEY = "loop.settings";
@@ -238,6 +240,7 @@ export function defaultSettings() {
     defaultAgent: "main",
     autoScroll: true,
     cloud: true,
+    budget: defaultBudget(),
   };
 }
 
@@ -272,6 +275,7 @@ export function readSettings(raw) {
     defaultAgent: String(data.defaultAgent || base.defaultAgent).trim() || base.defaultAgent,
     autoScroll: data.autoScroll !== false,
     cloud: data.cloud !== false,
+    budget: readBudget(data.budget),
   };
 }
 

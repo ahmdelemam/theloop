@@ -10,7 +10,7 @@ use std::time::Duration;
 mod eval;
 
 use clap::{Parser, Subcommand};
-use the_loop_types::{AgentEvent, SendResponse, StatusResponse, UserMessage};
+use the_loop_types::{AgentEvent, SendResponse, StatusResponse, TaskBudget, UserMessage};
 
 #[derive(Parser)]
 #[command(name = "the-loop", version, about = "the-loop agent harness")]
@@ -70,6 +70,12 @@ enum Command {
         /// Execution mode: direct (default) | orchestrated (Planner → workers → Judge).
         #[arg(long, default_value = "direct")]
         mode: String,
+        /// Cumulative budget for this task, e.g.
+        /// `turns=20,tokens=150k,cost=1.5,secs=1800`. Keys: turns, tokens
+        /// (accepts k/m), cost (USD), secs. Applied on the first submit and
+        /// persisted with the session.
+        #[arg(long)]
+        budget: Option<String>,
     },
 
     /// Approve or reject the session's pending action.
@@ -266,8 +272,13 @@ async fn run(command: Command) -> anyhow::Result<()> {
             ingress,
             poll_ms,
             mode,
+            budget,
         } => {
             let session_id = session.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+            let budget = match budget.as_deref() {
+                Some(spec) => Some(parse_budget(spec)?),
+                None => None,
+            };
             let client = reqwest::Client::new();
             let url = format!(
                 "{}/Session/{session_id}/submit/send",
@@ -285,6 +296,7 @@ async fn run(command: Command) -> anyhow::Result<()> {
                         "orchestrated" => Some(the_loop_types::SessionMode::Orchestrated),
                         _ => None,
                     },
+                    budget,
                 })
                 .send()
                 .await?;
@@ -436,6 +448,9 @@ fn print_status(s: &StatusResponse) {
         "session_id={} status={} turn={} cost_usd={:.6} event_seq={}",
         s.session_id, s.status, s.turn, s.cost_usd, s.event_seq
     );
+    if let Some(budget) = &s.budget {
+        println!("budget={budget}");
+    }
     if let Some(sandbox) = &s.sandbox {
         println!("sandbox={} workspace={}", sandbox.name, sandbox.workspace);
     }
@@ -451,6 +466,49 @@ fn print_status(s: &StatusResponse) {
             pending.action, pending.risk
         );
     }
+}
+
+/// Parse `--budget`: comma-separated `key=value` pairs. Keys: `turns`,
+/// `tokens` (accepts a `k`/`m` suffix), `cost` (USD, decimal), `secs`.
+fn parse_budget(spec: &str) -> anyhow::Result<TaskBudget> {
+    let mut budget = TaskBudget::default();
+    for pair in spec.split(',') {
+        let pair = pair.trim();
+        if pair.is_empty() {
+            continue;
+        }
+        let (key, value) = pair
+            .split_once('=')
+            .ok_or_else(|| anyhow::anyhow!("budget `{pair}` is not `key=value`"))?;
+        match key.trim() {
+            "turns" => budget.max_turns = Some(value.trim().parse()?),
+            "tokens" => budget.max_total_tokens = Some(parse_tokens(value.trim())?),
+            "cost" => budget.max_cost_usd = Some(value.trim().parse()?),
+            "secs" => budget.max_duration_secs = Some(value.trim().parse()?),
+            other => {
+                anyhow::bail!("unknown budget key `{other}` (expected turns, tokens, cost, secs)")
+            }
+        }
+    }
+    if budget.is_empty() {
+        anyhow::bail!("empty budget `{spec}` (expected e.g. `tokens=150k,cost=1.5`)");
+    }
+    budget.validate().map_err(|e| anyhow::anyhow!(e))?;
+    Ok(budget)
+}
+
+/// `150k` / `2m` / `150000` → tokens.
+fn parse_tokens(raw: &str) -> anyhow::Result<u64> {
+    let lower = raw.to_ascii_lowercase();
+    let (digits, multiplier) = match lower.strip_suffix('k') {
+        Some(d) => (d, 1_000u64),
+        None => match lower.strip_suffix('m') {
+            Some(d) => (d, 1_000_000u64),
+            None => (lower.as_str(), 1u64),
+        },
+    };
+    let n: u64 = digits.trim().parse()?;
+    Ok(n * multiplier)
 }
 
 fn check_session_id(session_id: &str) -> anyhow::Result<()> {
@@ -667,6 +725,38 @@ mod tests {
         let text = String::from_utf8_lossy(&buf[..n]);
         assert!(text.contains("200"), "{text}");
         assert!(text.contains("\"mcp_servers\":2"), "{text}");
+    }
+
+    #[test]
+    fn budget_flag_parses_keys_and_suffixes() {
+        let b = parse_budget("turns=20,tokens=150k,cost=1.5,secs=1800").unwrap();
+        assert_eq!(b.max_turns, Some(20));
+        assert_eq!(b.max_total_tokens, Some(150_000));
+        assert_eq!(b.max_cost_usd, Some(1.5));
+        assert_eq!(b.max_duration_secs, Some(1800));
+
+        assert_eq!(
+            parse_budget("tokens=2m").unwrap().max_total_tokens,
+            Some(2_000_000)
+        );
+        assert_eq!(
+            parse_budget("tokens = 150000").unwrap().max_total_tokens,
+            Some(150_000)
+        );
+        assert_eq!(
+            parse_budget(" cost = 0.25 ").unwrap().max_cost_usd,
+            Some(0.25)
+        );
+    }
+
+    #[test]
+    fn budget_flag_rejects_bad_specs() {
+        assert!(parse_budget("").is_err());
+        assert!(parse_budget("tokens").is_err());
+        assert!(parse_budget("tokens=abc").is_err());
+        assert!(parse_budget("tokens=0").is_err());
+        assert!(parse_budget("bananas=3").is_err());
+        assert!(parse_budget("tokens=-5").is_err());
     }
 
     #[test]

@@ -18,7 +18,7 @@ use the_loop_harness::{AgentRuntime, HarnessError, LoopState, QueryLoop, RunOutc
 use the_loop_sandbox::{SandboxCreateOptions, SandboxHandle};
 use the_loop_types::{
     AgentEvent, EventRing, LoopStateHeader, Message, PendingApprovalWire, RunOverrides,
-    SessionMode, StatusResponse, TaskStatus, TurnSummary, UserMessage,
+    SessionMode, StatusResponse, TaskBudget, TaskStatus, TurnSummary, UserMessage,
 };
 
 use crate::app::AppState;
@@ -75,16 +75,24 @@ impl Session {
         let mode = msg.mode.unwrap_or(SessionMode::Direct);
         let agent_name = msg.agent.clone().unwrap_or_else(|| "main".to_string());
         let overrides: Option<RunOverrides> = msg.overrides.clone();
+        // Task budget: the persisted one wins (it is a cumulative ceiling for
+        // the whole session); a first submit adopts the caller's budget.
+        let budget = resolve_budget(stored_budget(&ctx).await?, msg.budget);
+        if let Some(b) = &budget {
+            b.validate().map_err(TerminalError::new)?;
+        }
         // Resolve the loop BEFORE loading state so the header (which records
         // the alias) drives later segments deterministically.
-        let loop_ = app
-            .loop_for(
+        let loop_ = budgeted(
+            app.loop_for(
                 &agent_name,
                 overrides.as_ref().and_then(|o| o.model_alias.as_deref()),
                 overrides.as_ref().and_then(|o| o.max_turns),
             )
             .await
-            .map_err(TerminalError::new)?;
+            .map_err(TerminalError::new)?,
+            budget.as_ref(),
+        );
 
         let rt = RestateRuntime::new(&ctx, app.clone(), loop_.clone(), 0).await?;
         let (mut st, header) = load_state(&ctx, &session_id, &agent_name, rt.now())
@@ -93,6 +101,9 @@ impl Session {
         // Messages loaded from K/V are already persisted — resume the
         // checkpoint watermark after them.
         rt.set_watermark(st.messages.len());
+        // Durable: the first checkpoint writes it into the header, later
+        // segments and follow-ups re-read it.
+        st.budget = budget;
 
         let is_new = header.started_at.is_none();
         if is_new {
@@ -281,9 +292,38 @@ async fn loop_by_header(
         .agent_id
         .clone()
         .unwrap_or_else(|| "main".to_string());
-    app.loop_for(&agent, header.model_alias.as_deref(), None)
+    let loop_ = app
+        .loop_for(&agent, header.model_alias.as_deref(), None)
         .await
-        .map_err(|e| HandlerError::from(TerminalError::new(e)))
+        .map_err(|e| HandlerError::from(TerminalError::new(e)))?;
+    Ok(budgeted(loop_, header.budget.as_ref()))
+}
+
+/// The budget this session already adopted (`None` before the first
+/// checkpoint). Follow-ups inherit it — they never replace it.
+async fn stored_budget(ctx: &ObjectContext<'_>) -> Result<Option<TaskBudget>, HandlerError> {
+    let header: LoopStateHeader = ctx
+        .get::<Json<LoopStateHeader>>("loop_state")
+        .await?
+        .map(|j| j.into_inner())
+        .unwrap_or_default();
+    Ok(header.budget)
+}
+
+/// Resolve this submit's budget: the persisted one wins, otherwise the
+/// caller's (first submit). Empty budgets normalize to `None`.
+fn resolve_budget(stored: Option<TaskBudget>, incoming: Option<TaskBudget>) -> Option<TaskBudget> {
+    let budget = stored.filter(|b| !b.is_empty()).or(incoming);
+    budget.filter(|b| !b.is_empty())
+}
+
+/// Apply a budget to a cached loop without mutating it: the cache is shared
+/// by every session of the same agent/alias/turn-cap.
+fn budgeted(loop_: Arc<QueryLoop>, budget: Option<&TaskBudget>) -> Arc<QueryLoop> {
+    match budget {
+        Some(b) => Arc::new(loop_.with_budget(b)),
+        None => loop_,
+    }
 }
 
 /// Journaled, get-or-create sandbox (spec §8): deterministic name comes from
@@ -600,6 +640,27 @@ pub async fn serve(app: Arc<AppState>, addr: SocketAddr) -> Result<(), String> {
 mod tests {
     use super::*;
     use the_loop_types::RiskLevel;
+
+    #[test]
+    fn resolve_budget_prefers_the_persisted_budget() {
+        let persisted = TaskBudget {
+            max_turns: Some(3),
+            ..Default::default()
+        };
+        let incoming = TaskBudget {
+            max_turns: Some(99),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_budget(Some(persisted), Some(incoming)),
+            Some(persisted)
+        );
+        assert_eq!(resolve_budget(Some(persisted), None), Some(persisted));
+        assert_eq!(resolve_budget(None, Some(incoming)), Some(incoming));
+        assert_eq!(resolve_budget(None, None), None);
+        // An empty budget is the same as no budget.
+        assert_eq!(resolve_budget(Some(TaskBudget::default()), None), None);
+    }
 
     #[test]
     fn approve_handler_readonly() {

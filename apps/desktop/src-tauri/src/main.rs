@@ -15,7 +15,7 @@ use std::time::Duration;
 use serde::Serialize;
 use tauri::{AppHandle, Manager, State};
 
-use api::{Api, ApiError, GoalBody, SessionView};
+use api::{Api, ApiError, BudgetBody, GoalBody, SessionView};
 use state::{lock, AppState};
 
 #[derive(Serialize)]
@@ -288,12 +288,14 @@ async fn list_agents(state: State<'_, AppState>) -> Result<Vec<api::AgentChoice>
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn send(
     state: State<'_, AppState>,
     text: String,
     agent: String,
     mode: String,
     model_alias: Option<String>,
+    budget: Option<BudgetBody>,
     session_id: Option<String>,
     after_seq: u64,
 ) -> Result<SessionView, String> {
@@ -323,6 +325,10 @@ async fn send(
             Some(trimmed)
         }
     });
+    let budget = budget.filter(|budget| !budget.is_empty());
+    if let Some(budget) = &budget {
+        budget.validate()?;
+    }
     let token = token().await?;
     let folder = lock(&state.folder).clone();
     let workspace_id = push_snapshot(&state, &token, folder.as_deref()).await?;
@@ -344,6 +350,7 @@ async fn send(
             workspace_id.as_deref()
         },
         model_alias: model_alias.as_deref(),
+        budget,
     };
     let client = api_for(&state);
     let mut view = if let Some(session_id) = continuing {

@@ -5,6 +5,8 @@
 //! `LoopStateHeader` is the *small* durable summary; the conversation lives in
 //! per-turn `msg:{turn:06}` keys (spec §8 state-size discipline).
 
+use std::fmt;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -28,6 +30,10 @@ pub struct UserMessage {
     /// main agent can also escalate a direct run via `escalate_to_plan`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<SessionMode>,
+    /// Cumulative ceilings for this task (optional). Adopted on the first
+    /// submit and persisted with the session; follow-ups inherit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget: Option<TaskBudget>,
 }
 
 impl UserMessage {
@@ -37,6 +43,7 @@ impl UserMessage {
             agent: None,
             overrides: None,
             mode: None,
+            budget: None,
         }
     }
 }
@@ -50,6 +57,85 @@ pub struct RunOverrides {
     /// Turn cap for this run only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_turns: Option<u32>,
+}
+
+/// Cumulative ceilings for ONE task — the optional `budget` of a
+/// [`UserMessage`]. Each `Some` dimension lowers the matching harness
+/// `Limits` field (`Limits::cap_with`); a budget never raises a limit, so it
+/// can only shorten a run.
+///
+/// All four dimensions are measured over the whole session, exactly like the
+/// values `Limits::check` compares (`LoopState::turn`, `total_tokens()`,
+/// priced usage and `started_at`), so a resumed segment or a follow-up sees
+/// the same ceiling. The budget is resolved on the FIRST submit and then
+/// persisted in [`LoopStateHeader::budget`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct TaskBudget {
+    /// Ceiling on completed turns for the session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_turns: Option<u32>,
+    /// Ceiling on cumulative input + cached + output tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_total_tokens: Option<u64>,
+    /// Ceiling on cumulative dollars, priced with the active model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_cost_usd: Option<f64>,
+    /// Ceiling on wall-clock seconds since the session started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_duration_secs: Option<u64>,
+}
+
+impl TaskBudget {
+    /// No dimension set — equivalent to sending no budget at all.
+    pub fn is_empty(&self) -> bool {
+        self.max_turns.is_none()
+            && self.max_total_tokens.is_none()
+            && self.max_cost_usd.is_none()
+            && self.max_duration_secs.is_none()
+    }
+
+    /// Reject a budget that can never be honoured: `0` would stop the loop
+    /// before its first turn, and a negative/NaN dollar cap is a caller bug.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.max_turns == Some(0) {
+            return Err("budget `turns` must be greater than zero".to_string());
+        }
+        if self.max_total_tokens == Some(0) {
+            return Err("budget `tokens` must be greater than zero".to_string());
+        }
+        if self
+            .max_cost_usd
+            .is_some_and(|v| !v.is_finite() || v <= 0.0)
+        {
+            return Err("budget `cost` must be a positive number of US dollars".to_string());
+        }
+        if self.max_duration_secs == Some(0) {
+            return Err("budget `secs` must be greater than zero".to_string());
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Display for TaskBudget {
+    /// `turns=20,tokens=150000,cost=1.5,secs=1800` — the `--budget` spec shape
+    /// in a fixed key order (status output, logs, errors).
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(v) = self.max_turns {
+            parts.push(format!("turns={v}"));
+        }
+        if let Some(v) = self.max_total_tokens {
+            parts.push(format!("tokens={v}"));
+        }
+        if let Some(v) = self.max_cost_usd {
+            parts.push(format!("cost={v}"));
+        }
+        if let Some(v) = self.max_duration_secs {
+            parts.push(format!("secs={v}"));
+        }
+        f.write_str(&parts.join(","))
+    }
 }
 
 /// Serialized form of a sandbox handle persisted in [`LoopStateHeader`].
@@ -136,6 +222,10 @@ pub struct LoopStateHeader {
     /// Tool names a person allowed for the rest of this session.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub session_allow: Vec<String>,
+    /// Cumulative ceilings for this task; adopted from the first submit and
+    /// re-read by every later segment and follow-up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget: Option<TaskBudget>,
 }
 
 /// One entry of the bounded event ring (spec §10).
@@ -227,6 +317,9 @@ pub struct StatusResponse {
     pub event_seq: u64,
     #[serde(default)]
     pub pending_approval: Option<PendingApprovalWire>,
+    /// The task budget in force for this session (persisted in the header).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget: Option<TaskBudget>,
 }
 
 impl StatusResponse {
@@ -243,6 +336,7 @@ impl StatusResponse {
             error: h.error.clone(),
             event_seq: h.event_seq,
             pending_approval: h.pending_approval.clone(),
+            budget: h.budget,
         }
     }
 
@@ -281,6 +375,11 @@ mod tests {
                 max_turns: Some(3),
             }),
             mode: Some(SessionMode::Direct),
+            budget: Some(TaskBudget {
+                max_turns: Some(5),
+                max_cost_usd: Some(0.5),
+                ..Default::default()
+            }),
         };
         let json = serde_json::to_string(&msg).unwrap();
         let back: UserMessage = serde_json::from_str(&json).unwrap();
@@ -289,6 +388,110 @@ mod tests {
         let plain: UserMessage = serde_json::from_str(r#"{"text": "hi"}"#).unwrap();
         assert_eq!(plain.text, "hi");
         assert_eq!(plain.agent, None);
+        assert_eq!(plain.budget, None);
+    }
+
+    #[test]
+    fn task_budget_serde_is_partial_strict_and_compact() {
+        let empty: TaskBudget = serde_json::from_str("{}").unwrap();
+        assert!(empty.is_empty());
+
+        let partial: TaskBudget =
+            serde_json::from_str(r#"{"max_total_tokens":5000,"max_cost_usd":0.25}"#).unwrap();
+        assert_eq!(partial.max_total_tokens, Some(5000));
+        assert_eq!(partial.max_cost_usd, Some(0.25));
+        assert_eq!(partial.max_turns, None);
+        assert!(!partial.is_empty());
+
+        // Unset dimensions never serialize (the durable header stays small).
+        assert_eq!(
+            serde_json::to_string(&partial).unwrap(),
+            r#"{"max_total_tokens":5000,"max_cost_usd":0.25}"#
+        );
+        // A typo'd key is an error, not a silently ignored cap.
+        assert!(serde_json::from_str::<TaskBudget>(r#"{"tokens":5}"#).is_err());
+    }
+
+    #[test]
+    fn task_budget_validate_rejects_unusable_values() {
+        let bad = [
+            (
+                TaskBudget {
+                    max_turns: Some(0),
+                    ..Default::default()
+                },
+                "turns",
+            ),
+            (
+                TaskBudget {
+                    max_total_tokens: Some(0),
+                    ..Default::default()
+                },
+                "tokens",
+            ),
+            (
+                TaskBudget {
+                    max_cost_usd: Some(0.0),
+                    ..Default::default()
+                },
+                "cost",
+            ),
+            (
+                TaskBudget {
+                    max_cost_usd: Some(-1.0),
+                    ..Default::default()
+                },
+                "cost",
+            ),
+            (
+                TaskBudget {
+                    max_cost_usd: Some(f64::NAN),
+                    ..Default::default()
+                },
+                "cost",
+            ),
+            (
+                TaskBudget {
+                    max_duration_secs: Some(0),
+                    ..Default::default()
+                },
+                "secs",
+            ),
+        ];
+        for (budget, key) in bad {
+            let err = budget.validate().unwrap_err();
+            assert!(err.contains(key), "{err} must name `{key}`");
+        }
+        assert!(TaskBudget::default().validate().is_ok());
+        assert!(
+            TaskBudget {
+                max_turns: Some(1),
+                max_cost_usd: Some(0.01),
+                ..Default::default()
+            }
+            .validate()
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn task_budget_display_uses_the_cli_spec_shape() {
+        let b = TaskBudget {
+            max_turns: Some(20),
+            max_total_tokens: Some(150_000),
+            max_cost_usd: Some(1.5),
+            max_duration_secs: Some(1800),
+        };
+        assert_eq!(b.to_string(), "turns=20,tokens=150000,cost=1.5,secs=1800");
+        assert_eq!(TaskBudget::default().to_string(), "");
+        assert_eq!(
+            TaskBudget {
+                max_total_tokens: Some(7),
+                ..Default::default()
+            }
+            .to_string(),
+            "tokens=7"
+        );
     }
 
     #[test]
@@ -325,10 +528,19 @@ mod tests {
             compaction_count: 0,
             artifact_refs: Vec::new(),
             session_allow: vec!["shell".into()],
+            budget: Some(TaskBudget {
+                max_total_tokens: Some(50_000),
+                max_cost_usd: Some(2.0),
+                ..Default::default()
+            }),
         };
         let json = serde_json::to_string(&h).unwrap();
         let back: LoopStateHeader = serde_json::from_str(&json).unwrap();
         assert_eq!(back, h);
+        assert_eq!(
+            StatusResponse::from_header("sess-1", &back).budget,
+            h.budget
+        );
     }
 
     #[test]

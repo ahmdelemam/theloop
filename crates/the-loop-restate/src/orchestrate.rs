@@ -23,15 +23,15 @@ use std::time::Duration;
 
 use restate_sdk::prelude::*;
 use the_loop_harness::{
-    AgentRuntime, MergeStatus, add_worktree, chunk_steps, commit_worktree, ensure_base_commit,
-    merge_branch, repair_step, topological_waves, workspace_for,
+    AgentRuntime, MergeStatus, add_worktree, budget_slice, chunk_steps, commit_worktree,
+    ensure_base_commit, merge_branch, repair_step, topological_waves, workspace_for,
 };
 use the_loop_llm::ModelRequest;
 use the_loop_sandbox::{ExecSpec, SandboxHandle};
 use the_loop_types::{
-    ArtifactRef, Budget, CheckResult, JudgeRequest, JudgeVerdict, Message, ModelResponse,
-    PlanRequest, PlanStep, SandboxHandleWire, SubagentHandoff, SubagentReport, TaskPlan,
-    TaskStatus, Usage, WorkspaceMode,
+    ArtifactRef, CheckResult, JudgeRequest, JudgeVerdict, Message, ModelResponse, PlanRequest,
+    PlanStep, SandboxHandleWire, SubagentHandoff, SubagentReport, TaskPlan, TaskStatus, Usage,
+    WorkspaceMode,
 };
 
 use crate::app::AppState;
@@ -183,14 +183,9 @@ fn step_handoff(
             st.usage.cached_input_tokens,
             st.usage.output_tokens,
         );
-        Budget {
-            turns: app.limits.max_turns.saturating_sub(st.turn),
-            max_total_tokens: app
-                .limits
-                .max_total_tokens
-                .saturating_sub(st.total_tokens()),
-            max_cost_usd: (app.limits.max_cost_usd - cost_so_far).max(0.0),
-        }
+        // The session loop already carries the task budget (Session::submit
+        // and loop_by_header cap it), so its limits ARE the effective ceiling.
+        budget_slice(&rt.loop_().limits, st, cost_so_far)
     };
     Ok(SubagentHandoff {
         parent_session_id: st.session_id.clone(),

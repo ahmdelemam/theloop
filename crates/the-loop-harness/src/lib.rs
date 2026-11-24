@@ -30,7 +30,7 @@ pub use context::{ContextHandoff, ContextPipeline, TokenBudget, apply_handoff};
 pub use error::HarnessError;
 pub use events::EventBuffer;
 pub use hooks::{Hook, HookRegistry, PreToolDecision, StopDecision};
-pub use limits::{Limits, StopTrigger, admit_session};
+pub use limits::{Limits, StopTrigger, admit_session, budget_slice, limits_for_state};
 pub use mcp::{McpConfig, McpManager, McpRegistration};
 pub use permissions::{Decision, PermissionMode, PermissionPolicy, Rule};
 pub use plan_exec::{DagError, chunk_steps, execute_wave_calls, topological_waves, workspace_for};
