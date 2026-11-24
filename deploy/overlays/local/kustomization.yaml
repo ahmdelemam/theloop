@@ -3,6 +3,7 @@ kind: Kustomization
 resources:
   - ../../base/app
   - ../../base/sandbox-rbac
+  - restate-from-loopback.yaml
 images:
   - name: ghcr.io/ahmdelemam/the-loop-worker
     newName: k3d-the-loop-registry.localhost:5111/the-loop-worker

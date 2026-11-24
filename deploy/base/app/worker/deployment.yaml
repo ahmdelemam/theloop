@@ -32,6 +32,11 @@ spec:
           env:
             - name: THE_LOOP_CONFIG_DIR
               value: /etc/the-loop/config
+            - name: RESTATE_IDENTITY_PUBLIC_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: restate-identity
+                  key: public_key
             - name: COMMANDCODE_API_KEY
               valueFrom:
                 secretKeyRef:

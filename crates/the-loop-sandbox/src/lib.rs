@@ -14,6 +14,7 @@ pub mod backend;
 pub mod docker;
 pub mod factory;
 pub mod local_fs;
+pub mod path_confine;
 pub mod reaper;
 
 pub use backend::{
@@ -25,4 +26,5 @@ pub use factory::{
     DockerSandboxConfig, LocalFsSandboxConfig, SandboxConfig, build_sandbox_backend,
 };
 pub use local_fs::LocalFsSandboxBackend;
+pub use path_confine::{confine_lexical, resolve_host};
 pub use reaper::{LabelledSandbox, SessionView, reap_ids, should_reap};

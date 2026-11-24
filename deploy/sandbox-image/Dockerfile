@@ -3,6 +3,8 @@
 FROM debian:bookworm-slim
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates git \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --uid 1000 --no-create-home --shell /usr/sbin/nologin sandbox
+USER 1000
 WORKDIR /workspace
 CMD ["sleep", "infinity"]
