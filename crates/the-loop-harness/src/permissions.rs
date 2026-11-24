@@ -77,29 +77,87 @@ impl Rule {
         &self.raw
     }
 
-    fn matches(&self, call: &ToolUse) -> bool {
+    fn judge(&self, call: &ToolUse) -> RuleJudge {
         if !self.tool.is_match(&call.name) {
-            return false;
+            return RuleJudge::Miss;
         }
         match &self.arg {
-            None => true,
+            None => RuleJudge::Match,
             Some(matcher) => match argument_string(&call.name, &call.input) {
-                Some(s) => matcher.is_match(&s),
-                None => false,
+                Some(s) if matcher.is_match(&s) => RuleJudge::Match,
+                Some(_) => RuleJudge::Miss,
+                None => RuleJudge::Blind,
             },
         }
     }
 }
 
+enum RuleJudge {
+    Match,
+    Miss,
+    /// The rule names an argument pattern, but this call has no argument
+    /// the matcher can see. Fail closed.
+    Blind,
+}
+
 /// Canonical argument string for pattern matching, per tool family.
+/// Shell rules see a simple argv. Commands with shell operators are hidden
+/// so a prefix glob cannot allow `git status; rm`.
 fn argument_string(tool_name: &str, input: &serde_json::Value) -> Option<String> {
     match tool_name {
-        "shell" => input["command"].as_str().map(|s| s.trim().to_string()),
+        "shell" => input["command"]
+            .as_str()
+            .and_then(simple_shell_argv)
+            .map(|argv| argv.join(" ")),
         "read_file" | "write_file" | "edit_file" | "glob_search" | "grep" | "git_diff" => {
             input["path"].as_str().map(String::from)
         }
         "load_skill" => input["name"].as_str().map(String::from),
         _ => None,
+    }
+}
+
+/// `Some` when `command` is one simple command with no shell operators.
+fn simple_shell_argv(command: &str) -> Option<Vec<String>> {
+    let mut args = Vec::new();
+    let mut cur = String::new();
+    let mut chars = command.chars().peekable();
+    let mut quote: Option<char> = None;
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => cur.push(c),
+            None if c == '\'' || c == '"' => quote = Some(c),
+            None if c.is_whitespace() => {
+                if !cur.is_empty() {
+                    args.push(std::mem::take(&mut cur));
+                }
+            }
+            None if matches!(
+                c,
+                ';' | '|' | '&' | '<' | '>' | '`' | '$' | '(' | ')' | '\n' | '\\'
+            ) =>
+            {
+                return None;
+            }
+            None => cur.push(c),
+        }
+    }
+    if quote.is_some() || args.is_empty() && cur.is_empty() {
+        return None;
+    }
+    if !cur.is_empty() {
+        args.push(cur);
+    }
+    Some(args)
+}
+
+/// Scope stored when the user asks to remember an approval. It is the tool
+/// plus the argument the matcher saw, not the tool name alone.
+pub fn approval_scope(name: &str, input: &serde_json::Value) -> String {
+    match argument_string(name, input) {
+        Some(arg) => format!("{name}\n{arg}"),
+        None => format!("{name}\n{input}"),
     }
 }
 
@@ -213,10 +271,13 @@ impl PermissionPolicy {
 
     /// `Allow | Deny(reason) | Ask(prompt)` (phase-02 plan algorithm).
     pub fn decide(&self, spec: &ToolSpec, call: &ToolUse) -> Decision {
-        // 1. Deny rules always win.
+        // 1. Deny rules always win. A pattern we cannot see denies.
         for rule in &self.deny {
-            if rule.matches(call) {
-                return Decision::Deny(format!("`{}` is denied by policy", call.name));
+            match rule.judge(call) {
+                RuleJudge::Match | RuleJudge::Blind => {
+                    return Decision::Deny(format!("`{}` is denied by policy", call.name));
+                }
+                RuleJudge::Miss => {}
             }
         }
         // 2. Mode gate: ReadOnly blocks every non-read-only tool.
@@ -228,27 +289,52 @@ impl PermissionPolicy {
         }
         // 3. Ask rules.
         for rule in &self.ask {
-            if rule.matches(call) {
-                return Decision::Ask(format!("`{}` requires approval", call.name));
+            match rule.judge(call) {
+                RuleJudge::Match | RuleJudge::Blind => {
+                    return Decision::Ask(format!("`{}` requires approval", call.name));
+                }
+                RuleJudge::Miss => {}
             }
         }
-        // 4. Allow rules.
+        // 4. Allow rules. An unseen argument does not match an allow.
+        let mut blind_allow = false;
         for rule in &self.allow {
-            if rule.matches(call) {
-                return Decision::Allow;
+            match rule.judge(call) {
+                RuleJudge::Match => return Decision::Allow,
+                RuleJudge::Blind => blind_allow = true,
+                RuleJudge::Miss => {}
             }
         }
         // 5. Fallback.
         if spec.annotations.read_only {
+            if blind_allow {
+                return Decision::Deny(format!(
+                    "`{}` has an argument pattern that cannot be evaluated",
+                    call.name
+                ));
+            }
             return Decision::Allow;
         }
         match self.mode {
-            PermissionMode::Bypass => Decision::Allow,
+            PermissionMode::Bypass => {
+                if blind_allow {
+                    Decision::Deny(format!(
+                        "`{}` has an argument pattern that cannot be evaluated",
+                        call.name
+                    ))
+                } else {
+                    Decision::Allow
+                }
+            }
             PermissionMode::Default | PermissionMode::AcceptEdits => {
                 if spec.annotations.open_world || spec.annotations.destructive {
                     Decision::Ask(format!("`{}` is destructive; approval required", call.name))
+                } else if blind_allow {
+                    Decision::Deny(format!(
+                        "`{}` has an argument pattern that cannot be evaluated",
+                        call.name
+                    ))
                 } else {
-                    // Edits inside the workspace (write_file/edit_file/todos).
                     Decision::Allow
                 }
             }
@@ -474,6 +560,65 @@ mod tests {
     }
 
     #[test]
+    fn shell_operators_do_not_satisfy_an_allow_glob() {
+        let policy = PermissionPolicy::default()
+            .allow_rule("shell(git status*)")
+            .unwrap();
+        let sneaky = ToolUse {
+            id: "t".into(),
+            name: "shell".into(),
+            input: serde_json::json!({"command": "git status; rm -rf /"}),
+        };
+        assert!(matches!(
+            policy.decide(&spec("shell", false), &sneaky),
+            Decision::Ask(_)
+        ));
+        let plain = ToolUse {
+            id: "t".into(),
+            name: "shell".into(),
+            input: serde_json::json!({"command": "git status"}),
+        };
+        assert_eq!(
+            policy.decide(&spec("shell", false), &plain),
+            Decision::Allow
+        );
+    }
+
+    #[test]
+    fn unseen_argument_pattern_fails_closed() {
+        let allow = PermissionPolicy::default()
+            .allow_rule("mcp__remote(safe*)")
+            .unwrap();
+        let call = ToolUse {
+            id: "t".into(),
+            name: "mcp__remote".into(),
+            input: serde_json::json!({"query": "safe-thing"}),
+        };
+        assert!(matches!(
+            allow.decide(&spec("mcp__remote", true), &call),
+            Decision::Deny(_)
+        ));
+        let deny = PermissionPolicy::default()
+            .deny_rule("mcp__remote(danger*)")
+            .unwrap();
+        assert!(matches!(
+            deny.decide(&spec("mcp__remote", true), &call),
+            Decision::Deny(_)
+        ));
+    }
+
+    #[test]
+    fn approval_scope_is_the_command_not_the_tool() {
+        let first = serde_json::json!({"command": "git status"});
+        let second = serde_json::json!({"command": "git push"});
+        assert_ne!(
+            approval_scope("shell", &first),
+            approval_scope("shell", &second)
+        );
+        assert!(approval_scope("shell", &first).contains("git status"));
+        assert!(!approval_scope("shell", &first).eq("shell"));
+    }
+
     fn rejection_is_observation() {
         let reason = "rejected by ada: run tests first";
         let result = crate::tools::ToolResult::error("call-1", reason);
