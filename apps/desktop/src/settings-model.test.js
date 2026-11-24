@@ -109,3 +109,20 @@ test("search finds settings, including ones the app cannot perform", () => {
   assert.equal(waiting.detail, "Waiting for the catalog");
   assert.equal(searchSections("claude", rows).some((section) => section.id === "models"), true);
 });
+
+test("a saved budget survives a round trip and junk falls back to empty", () => {
+  const saved = readSettings(
+    JSON.stringify({
+      budget: { turns: "20", tokens: "150k", cost: "1.50", secs: "1800" },
+    }),
+  );
+  assert.deepEqual(saved.budget, { turns: "20", tokens: "150k", cost: "1.50", secs: "1800" });
+  assert.deepEqual(readSettings(JSON.stringify({ budget: "junk" })).budget, {
+    turns: "",
+    tokens: "",
+    cost: "",
+    secs: "",
+  });
+  assert.deepEqual(readSettings("{}").budget, { turns: "", tokens: "", cost: "", secs: "" });
+  assert.deepEqual(defaultSettings().budget, { turns: "", tokens: "", cost: "", secs: "" });
+});

@@ -1,15 +1,15 @@
 //! Client for `https://workload-api.local.dev`.
 //!
 //! Bearer auth on every route except `GET /health`.
-//! Create body: goal, agent, mode (`direct`, `orchestrated`, or `parallel`), workspace_id, model_alias.
-//! Follow-up body: goal, agent, mode, model_alias.
+//! Create body: goal, agent, mode (`direct`, `orchestrated`, or `parallel`), workspace_id, model_alias, budget.
+//! Follow-up body: goal, agent, mode, model_alias, budget.
 //! Approval body: allow, reason, remember. The API sets `by` from the token.
 //! Snapshot upload is a raw `application/x-tar` body.
 
 use std::time::Duration;
 
 use reqwest::RequestBuilder;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
@@ -59,6 +59,8 @@ pub struct SessionView {
     pub invocation_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub budget: Option<BudgetBody>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -84,6 +86,47 @@ pub struct AgentChoice {
     pub description: String,
 }
 
+/// Per-task caps for a session. Cumulative over the session; a budget can only
+/// lower the harness limits, and an exhausted run settles `incomplete`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct BudgetBody {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_turns: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_total_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_cost_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_duration_secs: Option<u64>,
+}
+
+impl BudgetBody {
+    pub fn is_empty(&self) -> bool {
+        self.max_turns.is_none()
+            && self.max_total_tokens.is_none()
+            && self.max_cost_usd.is_none()
+            && self.max_duration_secs.is_none()
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.max_turns == Some(0) {
+            return Err("budget turns must be above zero".into());
+        }
+        if self.max_total_tokens == Some(0) {
+            return Err("budget tokens must be above zero".into());
+        }
+        if let Some(cost) = self.max_cost_usd {
+            if !cost.is_finite() || cost <= 0.0 {
+                return Err("budget cost must be above zero".into());
+            }
+        }
+        if self.max_duration_secs == Some(0) {
+            return Err("budget seconds must be above zero".into());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Serialize)]
 pub struct GoalBody<'a> {
     pub goal: &'a str,
@@ -93,6 +136,8 @@ pub struct GoalBody<'a> {
     pub workspace_id: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model_alias: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub budget: Option<BudgetBody>,
 }
 
 #[derive(Serialize)]
@@ -451,10 +496,7 @@ pub fn event_name(event: &Value) -> String {
 
 pub fn drain_frames(buf: &mut String) -> Vec<SseFrame> {
     let mut frames = Vec::new();
-    loop {
-        let Some((at, len)) = find_sep(buf) else {
-            break;
-        };
+    while let Some((at, len)) = find_sep(buf) {
         let raw = buf[..at].to_string();
         buf.drain(..at + len);
         if let Some(frame) = parse_frame(&raw) {
@@ -604,7 +646,28 @@ fn parse_session(value: &Value) -> Result<SessionView, ApiError> {
         pending_approval: pending,
         invocation_id: as_string(value, "invocation_id"),
         updated_at: as_string(value, "updated_at").or_else(|| as_string(value, "created_at")),
+        budget: parse_budget(value.get("budget")),
     })
+}
+
+fn parse_budget(value: Option<&Value>) -> Option<BudgetBody> {
+    let value = value.filter(|item| item.is_object())?;
+    let budget = BudgetBody {
+        max_turns: value
+            .get("max_turns")
+            .and_then(|item| item.as_u64())
+            .map(|turns| turns.min(u32::MAX as u64) as u32),
+        max_total_tokens: value.get("max_total_tokens").and_then(|item| item.as_u64()),
+        max_cost_usd: value.get("max_cost_usd").and_then(|item| item.as_f64()),
+        max_duration_secs: value
+            .get("max_duration_secs")
+            .and_then(|item| item.as_u64()),
+    };
+    if budget.is_empty() {
+        None
+    } else {
+        Some(budget)
+    }
 }
 
 fn parse_approval(value: &Value) -> ApprovalView {
@@ -743,6 +806,7 @@ mod tests {
             mode: "orchestrated",
             workspace_id: Some("ws1"),
             model_alias: Some("fast"),
+            budget: None,
         };
         let value = serde_json::to_value(&body).unwrap();
         assert_eq!(value["goal"], "fix the parser");
@@ -750,6 +814,7 @@ mod tests {
         assert_eq!(value["mode"], "orchestrated");
         assert_eq!(value["workspace_id"], "ws1");
         assert_eq!(value["model_alias"], "fast");
+        assert!(value.get("budget").is_none());
         assert!(value.get("max_turns").is_none());
         assert!(value.get("by").is_none());
 
@@ -759,10 +824,120 @@ mod tests {
             mode: "direct",
             workspace_id: None,
             model_alias: None,
+            budget: None,
         };
         let value = serde_json::to_value(&follow).unwrap();
         assert!(value.get("workspace_id").is_none());
         assert!(value.get("model_alias").is_none());
+        assert!(value.get("budget").is_none());
+
+        let budgeted = GoalBody {
+            goal: "continue",
+            agent: "main",
+            mode: "direct",
+            workspace_id: None,
+            model_alias: None,
+            budget: Some(BudgetBody {
+                max_turns: Some(3),
+                max_cost_usd: Some(1.5),
+                ..Default::default()
+            }),
+        };
+        let value = serde_json::to_value(&budgeted).unwrap();
+        assert_eq!(
+            value["budget"],
+            serde_json::json!({"max_turns": 3, "max_cost_usd": 1.5})
+        );
+    }
+
+    #[test]
+    fn budget_body_rejects_zero_and_keeps_set_keys() {
+        let empty = BudgetBody::default();
+        assert!(empty.is_empty());
+        assert!(empty.validate().is_ok());
+        assert!(BudgetBody {
+            max_turns: Some(0),
+            ..Default::default()
+        }
+        .validate()
+        .is_err());
+        assert!(BudgetBody {
+            max_total_tokens: Some(0),
+            ..Default::default()
+        }
+        .validate()
+        .is_err());
+        assert!(BudgetBody {
+            max_duration_secs: Some(0),
+            ..Default::default()
+        }
+        .validate()
+        .is_err());
+        assert!(BudgetBody {
+            max_cost_usd: Some(0.0),
+            ..Default::default()
+        }
+        .validate()
+        .is_err());
+        assert!(BudgetBody {
+            max_cost_usd: Some(-1.5),
+            ..Default::default()
+        }
+        .validate()
+        .is_err());
+        assert!(BudgetBody {
+            max_cost_usd: Some(f64::NAN),
+            ..Default::default()
+        }
+        .validate()
+        .is_err());
+        assert!(BudgetBody {
+            max_turns: Some(3),
+            max_total_tokens: Some(150_000),
+            max_cost_usd: Some(1.5),
+            max_duration_secs: Some(1800),
+        }
+        .validate()
+        .is_ok());
+
+        let value = serde_json::to_value(BudgetBody {
+            max_turns: Some(3),
+            max_cost_usd: Some(1.5),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({"max_turns": 3, "max_cost_usd": 1.5})
+        );
+    }
+
+    #[test]
+    fn parses_a_session_budget_only_when_present() {
+        let session = parse_session(&serde_json::json!({
+            "id": "s3",
+            "budget": {
+                "max_turns": 3,
+                "max_total_tokens": 150000,
+                "max_cost_usd": 1.5,
+                "max_duration_secs": 1800
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            session.budget,
+            Some(BudgetBody {
+                max_turns: Some(3),
+                max_total_tokens: Some(150_000),
+                max_cost_usd: Some(1.5),
+                max_duration_secs: Some(1800),
+            })
+        );
+
+        let plain = parse_session(&serde_json::json!({"id": "s4"})).unwrap();
+        assert!(plain.budget.is_none());
+        let hollow = parse_session(&serde_json::json!({"id": "s5", "budget": {}})).unwrap();
+        assert!(hollow.budget.is_none());
     }
 
     #[test]
@@ -856,6 +1031,7 @@ mod tests {
                     mode: "orchestrated",
                     workspace_id: Some("ws1"),
                     model_alias: Some("fast"),
+                    budget: None,
                 },
             )
             .await

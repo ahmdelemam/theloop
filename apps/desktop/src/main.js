@@ -15,6 +15,7 @@ import { html } from "@codemirror/lang-html";
 import { css } from "@codemirror/lang-css";
 import { go } from "@codemirror/lang-go";
 import { yaml } from "@codemirror/lang-yaml";
+import { budgetBody, budgetLabel, budgetSummary, readBudget } from "./budget-model.js";
 import {
   STORAGE_KEY,
   modelLabel,
@@ -88,6 +89,7 @@ const state = {
   events: [],
   userMessages: [],
   status: null,
+  budgets: {},
   models: pickerModels([], initialPrefs, false),
   catalog: [],
   catalogLoaded: false,
@@ -232,6 +234,36 @@ function writePrefs(next) {
   } catch {
     /* the picker still follows the in-memory selection */
   }
+}
+
+const BUDGET_FIELDS = ["turns", "tokens", "cost", "secs"];
+
+function budgetFields() {
+  return BUDGET_FIELDS.map((key) => [key, document.getElementById(`budget-${key}`)]).filter(
+    ([, el]) => el,
+  );
+}
+
+function readBudgetInputs() {
+  const next = { ...state.prefs.budget };
+  for (const [key, el] of budgetFields()) next[key] = el.value;
+  writePrefs({ ...state.prefs, budget: next });
+  renderBudget();
+  return next;
+}
+
+function renderBudget(fill = false) {
+  const row = document.getElementById("budget-row");
+  const toggle = document.getElementById("budget-toggle");
+  if (!row || !toggle) return;
+  const budget = readBudget(state.prefs.budget);
+  if (fill) {
+    for (const [key, el] of budgetFields()) el.value = budget[key];
+  }
+  const label = budgetLabel(budget);
+  toggle.textContent = label ? `Budget · ${label}` : "Budget";
+  toggle.dataset.set = label ? "true" : "false";
+  toggle.setAttribute("aria-expanded", row.hidden ? "false" : "true");
 }
 
 function fillSelects() {
@@ -846,6 +878,12 @@ function renderStatus() {
   el.className = name;
   document.getElementById("st-turn").textContent = status ? `Turn ${status.turn ?? 0}` : "Turn —";
   document.getElementById("st-cost").textContent = status ? money(status.cost_usd) : "Cost —";
+  const budgetEl = document.getElementById("st-budget");
+  const budgetText =
+    budgetSummary(status?.budget) || budgetSummary(state.budgets[state.activeSession]);
+  budgetEl.hidden = !budgetText;
+  budgetEl.textContent = budgetText;
+  budgetEl.title = budgetText ? "Task budget" : "";
   renderDock();
 }
 
@@ -1066,6 +1104,7 @@ async function selectSession(id) {
         mode: known.mode || "direct",
         turn: known.turn || 0,
         cost_usd: known.cost_usd || 0,
+        budget: known.budget,
       }
     : null;
   render();
@@ -1136,6 +1175,7 @@ async function sendGoal() {
   const mode =
     state.mode === "orchestrated" || state.mode === "parallel" ? state.mode : "direct";
   const afterSeq = maxSeq();
+  const budget = budgetBody(state.prefs.budget);
   state.sending = true;
   state.userMessages.push({ text, after_seq: afterSeq, pending: true });
   renderTranscript();
@@ -1148,9 +1188,12 @@ async function sendGoal() {
       modelAlias: document.getElementById("model").value || null,
       sessionId: state.activeSession,
       afterSeq,
+      budget,
     });
     document.getElementById("goal").value = "";
     state.activeSession = session.id;
+    if (budget) state.budgets[session.id] = budget;
+    else delete state.budgets[session.id];
     state.status = session;
     state.note = "";
     await refreshSessions();
@@ -1478,6 +1521,12 @@ function bind() {
   document.getElementById("mode-agent").addEventListener("click", () => setMode("direct"));
   document.getElementById("mode-plan").addEventListener("click", () => setMode("orchestrated"));
   document.getElementById("mode-multi").addEventListener("click", () => setMode("parallel"));
+  document.getElementById("budget-toggle").addEventListener("click", () => {
+    const row = document.getElementById("budget-row");
+    row.hidden = !row.hidden;
+    renderBudget();
+  });
+  for (const [, el] of budgetFields()) el.addEventListener("input", readBudgetInputs);
   document.getElementById("run-cloud").addEventListener("click", () => {
     setCloud(state.prefs.cloud === false);
   });
@@ -1512,6 +1561,7 @@ async function boot() {
   bind();
   setMode(state.prefs.defaultMode);
   setCloud(state.prefs.cloud !== false);
+  renderBudget(true);
   fillSelects();
   render();
   if (!inDesktop()) {

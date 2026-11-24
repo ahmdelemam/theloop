@@ -94,12 +94,28 @@
         </div>
         <form id="composer">
           <textarea id="goal" rows="2" placeholder="Plan, search, build anything" spellcheck="false" autocomplete="off"></textarea>
+          <div id="budget-row" class="budget-row" hidden>
+            <label class="budget-field">Turns
+              <input id="budget-turns" type="number" min="1" step="1" inputmode="numeric" placeholder="—" />
+            </label>
+            <label class="budget-field">Tokens
+              <input id="budget-tokens" type="number" min="1" step="1" inputmode="numeric" placeholder="—" />
+            </label>
+            <label class="budget-field">Cost $
+              <input id="budget-cost" type="number" min="0.01" step="0.01" inputmode="decimal" placeholder="—" />
+            </label>
+            <label class="budget-field">Secs
+              <input id="budget-secs" type="number" min="1" step="1" inputmode="numeric" placeholder="—" />
+            </label>
+            <span class="budget-hint">Caps this task. Exhausted runs stop and report what is left.</span>
+          </div>
           <div class="composer-foot">
             <div class="mode" role="group" aria-label="Mode">
               <button id="mode-agent" type="button" class="on">Agent</button>
               <button id="mode-plan" type="button">Plan</button>
               <button id="mode-multi" type="button">Multi</button>
             </div>
+            <button id="budget-toggle" type="button" class="quiet budget-toggle" aria-expanded="false" aria-controls="budget-row" title="Cap turns, tokens, cost and time for this task">Budget</button>
             <button id="run-cloud" type="button" class="cloud-run on" aria-pressed="true" title="Run this goal in a sandbox on the cluster until it finishes">Cloud</button>
             <select id="model" class="quiet" aria-label="Model" title="Model"></select>
             <button id="send" type="submit" class="send" aria-label="Send" title="Send">
@@ -120,6 +136,7 @@
         <span id="st-status">No session</span>
         <span id="st-turn">Turn —</span>
         <span id="st-cost">Cost —</span>
+        <span id="st-budget" hidden></span>
         <span id="toast" class="toast" aria-live="polite"></span>
       </footer>
     </div>
